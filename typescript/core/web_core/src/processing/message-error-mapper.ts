@@ -25,6 +25,7 @@ import {
   A2uiRecursionError,
   A2uiRpcError,
   A2uiStateError,
+  A2uiUrlBlockedError,
   A2uiValidationError,
 } from '../errors.js';
 
@@ -218,6 +219,7 @@ function resolveErrorCode(err: unknown, isV1: boolean): string {
   }
   if (err instanceof A2uiCatalogError) return 'CATALOG_NOT_FOUND';
   if (err instanceof A2uiDataError) return 'DATA_ERROR';
+  if (err instanceof A2uiUrlBlockedError) return isV1 ? 'EXECUTION_ERROR' : 'URL_BLOCKED';
   if (err instanceof A2uiExpressionError) return 'EXPRESSION_ERROR';
   if (err instanceof A2uiValidationError) {
     if (err.code === 'UNALLOWED_PARENT' || err.code === 'UNALLOWED_CHILD') {

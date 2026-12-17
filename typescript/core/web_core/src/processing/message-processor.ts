@@ -15,7 +15,21 @@
  */
 
 import {zodToJsonSchema} from 'zod-to-json-schema';
-import {SurfaceModel, ActionListener, type ActionPayload} from '../state/surface-model.js';
+import {
+  reportBlockedSurfaceUrl,
+  SurfaceModel,
+  ActionListener,
+  type ActionPayload,
+  type SurfaceModelOptions,
+} from '../state/surface-model.js';
+import {filterUrlsByBehavior, scrapeSchemaBehavior} from '../resolution/generic-binder.js';
+import {
+  applyUrlSecurityPolicy,
+  DEFAULT_URL_SECURITY_POLICY,
+  validatePolicyOptIns,
+  type UrlContext,
+  type UrlSecurityPolicy,
+} from '../security/url_security_policy.js';
 import {Catalog, ComponentApi} from '../catalog/types.js';
 import {exclusiveUnionOverride} from '../catalog/exclusive_union.js';
 import {cleanSchemaNode} from '../catalog/schema_generator.js';
@@ -204,6 +218,13 @@ export interface MessageProcessorOptions {
    * Requires `outboundListener`.
    */
   unifiedOutbound?: boolean;
+  /**
+   * Decides which URLs components and functions may load, open, or embed on
+   * every surface this processor creates. Defaults to
+   * `PermissiveUrlSecurityPolicy`, which applies only the built-in baseline
+   * checks.
+   */
+  urlSecurityPolicy?: UrlSecurityPolicy;
 }
 
 import {formatZodIssue} from './format-zod-issue.js';
@@ -237,6 +258,10 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
   /** Whether outbound messages, and so `callAgentFunction`, can reach the agent. */
   private readonly hasOutboundListener: boolean;
   private disposed = false;
+  /** The URL security policy of the surfaces this processor creates. */
+  private readonly urlSecurityPolicy: UrlSecurityPolicy;
+  /** The URL security options of the surfaces this processor creates. */
+  private readonly surfaceOptions: SurfaceModelOptions;
   /**
    * What the last check of each surface's components found, under a config
    * that defers the reference and reachability checks, with the number of
@@ -282,10 +307,18 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
     this.reportErrorsOnly = options?.reportErrorsOnly ?? false;
     this.outboundListener = options?.outboundListener;
     this.unifiedOutbound = Boolean(options?.unifiedOutbound);
+    if (options?.urlSecurityPolicy !== undefined) {
+      validatePolicyOptIns(options.urlSecurityPolicy);
+    }
+    this.urlSecurityPolicy = options?.urlSecurityPolicy ?? DEFAULT_URL_SECURITY_POLICY;
+    this.surfaceOptions = {
+      urlSecurityPolicy: this.urlSecurityPolicy,
+    };
     this.rpc = new RpcHandler({
       catalogs: this.registeredCatalogs,
       outboundListener: options?.outboundListener,
       defaultTimeoutMs: options?.defaultTimeoutMs,
+      surfaceOptions: this.surfaceOptions,
     });
     this.hasOutboundListener = Boolean(options?.outboundListener);
     this.validationConfig = options?.validationConfig
@@ -1133,21 +1166,20 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
     if (targetCatalog) {
       availableCatalogs.set(targetCatalog.id, targetCatalog);
     }
-    return new DataContext(
-      new SurfaceModel(
-        fallbackSurfaceId,
-        targetCatalog,
-        availableCatalogs,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-        this.maxAgentCallCacheEntries,
-      ),
-      '/',
+    const fallbackSurface = new SurfaceModel(
+      fallbackSurfaceId,
+      targetCatalog,
+      availableCatalogs,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      this.maxAgentCallCacheEntries,
+      this.surfaceOptions,
     );
+    return new DataContext(fallbackSurface, '/');
   }
 
   /**
@@ -1205,6 +1237,54 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
 
     this.withValidationConfig(context, () => this.applyStateOperation(op));
     return null;
+  }
+
+  /**
+   * Passes marked URL properties on a surface theme through the URL security
+   * policy. Blocked URLs are removed from the theme and returned for
+   * reporting; rewritten URLs replace the original.
+   *
+   * @param theme The validated theme.
+   * @param catalog The surface's default catalog.
+   * @param surfaceId The surface's identifier.
+   */
+  private sanitizeThemeUrls(
+    theme: unknown,
+    catalog: Catalog<T> | undefined,
+    surfaceId: string,
+  ): {
+    theme: unknown;
+    blockedUrls: Array<{
+      url: string;
+      context: UrlContext;
+      propertyName: string;
+    }>;
+  } {
+    if (!catalog?.themeSchema || !isRecord(theme)) return {theme, blockedUrls: []};
+    const themeBehavior = scrapeSchemaBehavior(catalog.themeSchema);
+    const blockedUrls: Array<{
+      url: string;
+      context: UrlContext;
+      propertyName: string;
+    }> = [];
+    const filtered = filterUrlsByBehavior(
+      theme,
+      themeBehavior,
+      ['theme'],
+      (rawUrl, context, propertyName) => {
+        const allowed = applyUrlSecurityPolicy(this.urlSecurityPolicy, rawUrl, context, {
+          surfaceId,
+          catalogId: catalog.id,
+          propertyName,
+        });
+        if (allowed === undefined) {
+          blockedUrls.push({url: rawUrl, context, propertyName});
+        }
+        return allowed;
+      },
+      true,
+    );
+    return {theme: filtered, blockedUrls};
   }
 
   private validateSurfaceTheme(
@@ -1280,6 +1360,11 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
     }
 
     const validatedTheme = this.validateSurfaceTheme(theme, catalog, surfaceId);
+    const {theme: surfaceTheme, blockedUrls} = this.sanitizeThemeUrls(
+      validatedTheme,
+      catalog,
+      surfaceId,
+    );
 
     const surfaceVersion = msgVersion ?? catalog?.protocolVersion;
 
@@ -1296,13 +1381,14 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
       surfaceId,
       catalog,
       availableCatalogs,
-      validatedTheme,
+      surfaceTheme,
       sendDataModel ?? false,
       undefined,
       op.rootId ?? 'root',
       op.metadata,
       surfaceVersion,
       this.maxAgentCallCacheEntries,
+      this.surfaceOptions,
     );
     // From v1.0, a function the renderer does not implement runs on the agent.
     // Without an outbound listener there is no way to reach it, so such calls
@@ -1321,6 +1407,14 @@ export class MessageProcessor<T extends ComponentApi = ComponentApi> {
             );
     }
     this.model.addSurface(surface);
+    for (const blocked of blockedUrls) {
+      // Reports each blocked URL on the new surface's warning stream without
+      // asking the policy again.
+      reportBlockedSurfaceUrl(surface, blocked.url, blocked.context, {
+        catalogId: catalog?.id,
+        propertyName: blocked.propertyName,
+      });
+    }
 
     try {
       if (dataModel) {
@@ -1931,4 +2025,8 @@ function withStrictDefaults(config: ValidationConfig): ValidationConfig {
     allowUnknownElements: false,
     ...config,
   };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

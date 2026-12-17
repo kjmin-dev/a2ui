@@ -336,9 +336,44 @@ function isOptionalAnyOf(schemaObj: Record<string, unknown>, def: unknown): bool
   );
 }
 
+function findInnerRef(def: unknown): string | undefined {
+  const visited = new Set<object>();
+  let current: unknown = def;
+  while (current && typeof current === 'object') {
+    if (visited.has(current)) return undefined;
+    visited.add(current);
+    const d = current as {
+      typeName?: string;
+      description?: unknown;
+      innerType?: {_def?: unknown};
+      schema?: {_def?: unknown};
+    };
+    if (typeof d.description === 'string' && d.description.startsWith('REF:')) {
+      const content = d.description.substring(4);
+      const pipeIndex = content.indexOf('|');
+      return pipeIndex === -1 ? content : content.substring(0, pipeIndex);
+    }
+    if (
+      d.typeName === 'ZodOptional' ||
+      d.typeName === 'ZodDefault' ||
+      d.typeName === 'ZodReadonly' ||
+      d.typeName === 'ZodCatch'
+    ) {
+      current = d.innerType?._def;
+    } else if (d.typeName === 'ZodEffects') {
+      current = d.schema?._def;
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /**
  * `zod-to-json-schema` `postProcess` callback that writes `x-a2ui-url-context`
- * from `spec()` / `specDef()` annotations onto the serialized JSON Schema node.
+ * from `spec()` / `specDef()` annotations onto the serialized JSON Schema node,
+ * and preserves an inner `REF:` pointer when a wrapper (such as `.optional()`)
+ * carries a plain prose `.describe(...)`.
  */
 export const specUrlContextPostProcess: PostProcessCallback = (jsonSchema, def) => {
   if (jsonSchema && def) {
@@ -351,12 +386,25 @@ export const specUrlContextPostProcess: PostProcessCallback = (jsonSchema, def) 
     // Outside an object's properties, an optional schema is written as
     // `anyOf: [{not: {}}, inner]`. The inner node already carries its mark, so
     // only a mark set on the optional schema itself belongs on the `anyOf`.
+    const isNullable = (def as {typeName?: unknown}).typeName === 'ZodNullable';
     const own = isOptionalAnyOf(schemaObj, def)
       ? ownUrlContext(def)
-      : readSpecUrlContext(def, isCollapsed);
+      : readSpecUrlContext(def, isCollapsed, isCollapsed || isNullable);
     const merged = mergeUrlContext(existing, own);
     if (merged !== undefined) {
       schemaObj[URL_CONTEXT_KEYWORD] = merged;
+    }
+    const desc = schemaObj.description;
+    if (
+      typeof desc === 'string' &&
+      !desc.startsWith('REF:') &&
+      !isOptionalAnyOf(schemaObj, def) &&
+      (def as {typeName?: unknown}).typeName !== 'ZodNullable'
+    ) {
+      const innerRef = findInnerRef(def);
+      if (innerRef !== undefined) {
+        schemaObj.description = `REF:${innerRef}|${desc}`;
+      }
     }
   }
   return jsonSchema;

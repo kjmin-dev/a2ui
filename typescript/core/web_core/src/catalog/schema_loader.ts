@@ -20,6 +20,7 @@ import {validateMetadata} from '../common/metadata.js';
 import {isAtLeastVersion} from '../common/semver.js';
 import {assertUax31Identifier} from '../common/uax31.js';
 import {A2uiCatalogError} from '../errors.js';
+import {isUrlContextAnnotation} from '../security/url_schema.js';
 import {CommonSchemas, ComponentCommonSchema} from '../types/common-types.js';
 import {AT_COMPONENT_MIXIN_KEYS, markStandardMixinSchema} from './component_envelope.js';
 import {exclusiveUnion} from './exclusive_union.js';
@@ -157,9 +158,8 @@ function attachUrlContext<T extends z.ZodTypeAny>(
   propSchema: Record<string, unknown>,
 ): T {
   const incoming = propSchema[URL_CONTEXT_KEYWORD];
-  // A non-string value is ignored here, so the schema carries no mark for it.
-  // Rejecting it (and unknown strings) at load time arrives with the URL
-  // security policy implementation (#4104).
+  // Non-string and unknown values are rejected at catalog load time by
+  // `assertUrlMarksSupported`.
   if (typeof incoming !== 'string') return schema;
   const existing = readSpecUrlContext(schema._def, false);
   const merged = mergeUrlContext(existing, incoming);
@@ -323,8 +323,8 @@ function convertUnionToZod(
   visitedPointers: Set<string>,
   defCache: Map<string, z.ZodTypeAny>,
 ): z.ZodTypeAny | undefined {
-  const isOneOf = Array.isArray(propSchema.oneOf);
-  const rawBranches = (propSchema.oneOf || propSchema.anyOf) as unknown[];
+  const isOneOf = Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0;
+  const rawBranches = (isOneOf ? propSchema.oneOf : propSchema.anyOf) as unknown[];
   const branches = rawBranches.filter(
     (b): b is Record<string, unknown> => typeof b === 'object' && b !== null,
   );
@@ -356,6 +356,208 @@ function convertUnionToZod(
   return attachUrlContext(described, propSchema);
 }
 
+function zodContainsUrlContext(schema: z.ZodTypeAny, seen = new Set<z.ZodTypeAny>()): boolean {
+  if (!schema || typeof schema !== 'object' || seen.has(schema)) return false;
+  seen.add(schema);
+  if (readSpecUrlContext(schema._def, false) !== undefined) return true;
+  const def = schema._def as Record<string, unknown> | undefined;
+  const typeName = def?.typeName as string | undefined;
+  if (typeName === 'ZodObject') {
+    const shape = (schema as z.AnyZodObject).shape as Record<string, z.ZodTypeAny> | undefined;
+    if (shape && Object.values(shape).some(v => zodContainsUrlContext(v, seen))) return true;
+    const catchall = def?.catchall as z.ZodTypeAny | undefined;
+    if (
+      catchall &&
+      catchall._def?.typeName !== 'ZodNever' &&
+      zodContainsUrlContext(catchall, seen)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (typeName === 'ZodArray') {
+    return zodContainsUrlContext((schema as z.ZodArray<z.ZodTypeAny>).element, seen);
+  }
+  if (typeName === 'ZodRecord') {
+    return zodContainsUrlContext(def?.valueType as z.ZodTypeAny, seen);
+  }
+  if (typeName === 'ZodUnion' || typeName === 'ZodDiscriminatedUnion') {
+    const options = (def?.options as z.ZodTypeAny[] | undefined) ?? [];
+    return options.some(o => zodContainsUrlContext(o, seen));
+  }
+  if (typeName === 'ZodIntersection') {
+    return (
+      zodContainsUrlContext(def?.left as z.ZodTypeAny, seen) ||
+      zodContainsUrlContext(def?.right as z.ZodTypeAny, seen)
+    );
+  }
+  if (typeName === 'ZodPipeline') {
+    return (
+      zodContainsUrlContext(def?.in as z.ZodTypeAny, seen) ||
+      zodContainsUrlContext(def?.out as z.ZodTypeAny, seen)
+    );
+  }
+  if (
+    typeName === 'ZodOptional' ||
+    typeName === 'ZodNullable' ||
+    typeName === 'ZodDefault' ||
+    typeName === 'ZodReadonly' ||
+    typeName === 'ZodCatch' ||
+    typeName === 'ZodBranded'
+  ) {
+    const inner = (def?.innerType ?? def?.type) as z.ZodTypeAny | undefined;
+    return inner ? zodContainsUrlContext(inner, seen) : false;
+  }
+  if (typeName === 'ZodEffects') {
+    return zodContainsUrlContext(def?.schema as z.ZodTypeAny, seen);
+  }
+  if (typeName === 'ZodLazy') {
+    return true;
+  }
+  return false;
+}
+
+function unwrapOptionalOrDefault(schema: z.ZodTypeAny): {
+  inner: z.ZodTypeAny;
+  isOptional: boolean;
+  hasDefault: boolean;
+  defaultValue: () => unknown;
+} {
+  let inner = schema;
+  let isOptional = false;
+  let hasDefault = false;
+  let defaultValue: () => unknown = () => undefined;
+  while (inner._def?.typeName === 'ZodOptional' || inner._def?.typeName === 'ZodDefault') {
+    if (inner._def.typeName === 'ZodOptional') {
+      isOptional = true;
+      inner = (inner as z.ZodOptional<z.ZodTypeAny>).unwrap();
+    } else {
+      hasDefault = true;
+      defaultValue = (inner._def as {defaultValue: () => unknown}).defaultValue;
+      inner = (inner._def as {innerType: z.ZodTypeAny}).innerType;
+    }
+  }
+  return {inner, isOptional, hasDefault, defaultValue};
+}
+
+function mergePropertyZod(existing: z.ZodTypeAny, incoming: z.ZodTypeAny): z.ZodTypeAny {
+  const existingCtx = readSpecUrlContext(existing._def, false);
+  const incomingCtx = readSpecUrlContext(incoming._def, false);
+  const mergedCtx = mergeUrlContext(existingCtx, incomingCtx);
+  const leftInfo = unwrapOptionalOrDefault(existing);
+  const rightInfo = unwrapOptionalOrDefault(incoming);
+  const left = leftInfo.inner;
+  const right = rightInfo.inner;
+  const allowOmit =
+    (leftInfo.isOptional || leftInfo.hasDefault) && (rightInfo.isOptional || rightInfo.hasDefault);
+  const wrapMerged = (merged: z.ZodTypeAny): z.ZodTypeAny => {
+    if (!allowOmit) return merged;
+    if (rightInfo.hasDefault) return merged.default(rightInfo.defaultValue());
+    if (leftInfo.hasDefault) return merged.default(leftInfo.defaultValue());
+    return merged.optional();
+  };
+  let result = incoming;
+  if (left._def?.typeName === 'ZodObject' && right._def?.typeName === 'ZodObject') {
+    const mergedShape: Record<string, z.ZodTypeAny> = {
+      ...((left as z.AnyZodObject).shape as Record<string, z.ZodTypeAny>),
+    };
+    assignMergedShape(mergedShape, (right as z.AnyZodObject).shape as Record<string, z.ZodTypeAny>);
+    let mergedObj: z.AnyZodObject = z.object(mergedShape);
+    const leftCatchall = (left._def as {catchall?: z.ZodTypeAny}).catchall;
+    const rightCatchall = (right._def as {catchall?: z.ZodTypeAny}).catchall;
+    const hasLeftCatchall = Boolean(leftCatchall && leftCatchall._def?.typeName !== 'ZodNever');
+    const hasRightCatchall = Boolean(rightCatchall && rightCatchall._def?.typeName !== 'ZodNever');
+    if (hasLeftCatchall && hasRightCatchall) {
+      mergedObj = mergedObj.catchall(mergePropertyZod(leftCatchall!, rightCatchall!));
+    } else if (hasLeftCatchall) {
+      mergedObj = mergedObj.catchall(leftCatchall!);
+    } else if (hasRightCatchall) {
+      mergedObj = mergedObj.catchall(rightCatchall!);
+    } else {
+      const leftUnknown = (left._def as {unknownKeys?: string}).unknownKeys;
+      const rightUnknown = (right._def as {unknownKeys?: string}).unknownKeys;
+      if (leftUnknown === 'strict' || rightUnknown === 'strict') {
+        mergedObj = mergedObj.strict();
+      } else if (leftUnknown === 'passthrough' || rightUnknown === 'passthrough') {
+        mergedObj = mergedObj.passthrough();
+      }
+    }
+    result = wrapMerged(mergedObj);
+  } else if (left._def?.typeName === 'ZodArray' && right._def?.typeName === 'ZodArray') {
+    const mergedArr = z.array(
+      mergePropertyZod(
+        (left as z.ZodArray<z.ZodTypeAny>).element,
+        (right as z.ZodArray<z.ZodTypeAny>).element,
+      ),
+    );
+    result = wrapMerged(mergedArr);
+  } else if (left._def?.typeName === 'ZodRecord' && right._def?.typeName === 'ZodRecord') {
+    const mergedRec = z.record(
+      mergePropertyZod(
+        (left._def as {valueType: z.ZodTypeAny}).valueType,
+        (right._def as {valueType: z.ZodTypeAny}).valueType,
+      ),
+    );
+    result = wrapMerged(mergedRec);
+  } else if (existingCtx !== undefined || zodContainsUrlContext(left) || leftInfo.hasDefault) {
+    result = wrapMerged(left.and(right));
+  }
+  if (mergedCtx !== undefined && readSpecUrlContext(result._def, false) !== mergedCtx) {
+    return spec(result, {keywords: {[URL_CONTEXT_KEYWORD]: mergedCtx}});
+  }
+  return result;
+}
+
+function assignMergedShape(
+  target: Record<string, z.ZodTypeAny>,
+  incoming: Record<string, z.ZodTypeAny>,
+): void {
+  for (const [key, propSchema] of Object.entries(incoming)) {
+    target[key] = Object.hasOwn(target, key)
+      ? mergePropertyZod(target[key], propSchema)
+      : propSchema;
+  }
+}
+
+function branchNeedsIntersection(
+  branch: Record<string, unknown>,
+  rootDoc: Record<string, unknown>,
+  visited = new Set<string>(),
+): boolean {
+  if (Array.isArray(branch.oneOf) || Array.isArray(branch.anyOf)) return true;
+  if (
+    typeof branch.additionalProperties === 'object' &&
+    branch.additionalProperties !== null &&
+    !Array.isArray(branch.additionalProperties)
+  ) {
+    return true;
+  }
+  if (typeof branch.items === 'object' && branch.items !== null && !Array.isArray(branch.items)) {
+    return true;
+  }
+  if (Array.isArray(branch.allOf)) {
+    for (const sub of branch.allOf) {
+      if (
+        sub &&
+        typeof sub === 'object' &&
+        branchNeedsIntersection(sub as Record<string, unknown>, rootDoc, visited)
+      ) {
+        return true;
+      }
+    }
+  }
+  if (
+    typeof branch.$ref === 'string' &&
+    branch.$ref.startsWith('#/') &&
+    !visited.has(branch.$ref)
+  ) {
+    visited.add(branch.$ref);
+    const target = resolveJsonPointer(rootDoc, branch.$ref);
+    if (target && branchNeedsIntersection(target, rootDoc, visited)) return true;
+  }
+  return false;
+}
+
 /**
  * Converts an `allOf`-composed JSON Schema property or leaf `$defs` entry into a Zod schema.
  *
@@ -376,7 +578,23 @@ function convertAllOfPropertyToZod(
   );
   if (branches.length === 0) return undefined;
 
-  if (rootDoc) {
+  const hasSiblingAdditionalProps =
+    typeof propSchema.additionalProperties === 'object' &&
+    propSchema.additionalProperties !== null &&
+    !Array.isArray(propSchema.additionalProperties);
+  const hasSiblingItems =
+    typeof propSchema.items === 'object' &&
+    propSchema.items !== null &&
+    !Array.isArray(propSchema.items);
+  const hasSiblingProperties =
+    typeof propSchema.properties === 'object' && propSchema.properties !== null;
+
+  if (
+    rootDoc &&
+    !hasSiblingAdditionalProps &&
+    !hasSiblingItems &&
+    !branches.some(b => branchNeedsIntersection(b, rootDoc))
+  ) {
     const subSchemas = collectComponentSubSchemas(
       propSchema,
       rootDoc,
@@ -400,7 +618,7 @@ function convertAllOfPropertyToZod(
       const shape: Record<string, z.ZodTypeAny> = {};
       for (const s of subSchemas) {
         if (s.kind === 'zod') {
-          Object.assign(shape, s.properties);
+          assignMergedShape(shape, s.properties);
           continue;
         }
         const propShape = convertPropertiesToShape(
@@ -411,7 +629,7 @@ function convertAllOfPropertyToZod(
           new Set(visitedPointers),
           defCache,
         );
-        Object.assign(shape, propShape);
+        assignMergedShape(shape, propShape);
       }
       const baseObj = z.object(shape);
       const forbidExtra =
@@ -446,6 +664,16 @@ function convertAllOfPropertyToZod(
   for (let i = 1; i < zodBranches.length; i++) {
     intersected = intersected.and(zodBranches[i]);
   }
+  if (hasSiblingProperties || hasSiblingAdditionalProps || hasSiblingItems) {
+    const rest: Record<string, unknown> = {...propSchema};
+    delete rest.allOf;
+    delete rest.default;
+    delete rest.description;
+    delete rest.not;
+    delete rest[URL_CONTEXT_KEYWORD];
+    const siblingZod = convertPropertyShapeToZod(rest, rootDoc, new Set(visitedPointers), defCache);
+    intersected = siblingZod.and(intersected);
+  }
   return finalizePropertyZod(intersected, propSchema, rootDoc, visitedPointers, defCache);
 }
 
@@ -469,6 +697,257 @@ function convertPropertyToZod(
   visitedPointers = new Set<string>(),
   defCache = new Map<string, z.ZodTypeAny>(),
 ): z.ZodTypeAny {
+  return convertPropertyShapeToZod(propSchema, rootDoc, visitedPointers, defCache);
+}
+
+/** Keywords whose value is a map from names or patterns to schemas. */
+const SCHEMA_MAP_KEYWORDS = new Set([
+  'properties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+  'patternProperties',
+]);
+/** Keywords whose value is data, not a schema. */
+const DATA_KEYWORDS = new Set(['const', 'enum', 'default', 'examples']);
+/** Non-schema metadata keywords allowed alongside `$ref` without being flagged. */
+const REF_SIBLING_METADATA_KEYWORDS = new Set([
+  '$ref',
+  URL_CONTEXT_KEYWORD,
+  'description',
+  'title',
+  'default',
+  '$comment',
+  'examples',
+]);
+
+function resolveLocalDefTarget(
+  schema: Record<string, unknown>,
+  rootDoc?: Record<string, unknown>,
+): Record<string, unknown> {
+  let current = schema;
+  const seen = new Set<string>();
+  while (
+    rootDoc &&
+    typeof current.$ref === 'string' &&
+    (current.$ref.startsWith('#/$defs/') || current.$ref.startsWith('#/definitions/')) &&
+    !seen.has(current.$ref)
+  ) {
+    seen.add(current.$ref);
+    const target = resolveJsonPointer(rootDoc, current.$ref);
+    if (!target) break;
+    current = target;
+  }
+  return current;
+}
+
+function assertMarkedSchemaTypeSupported(
+  schema: Record<string, unknown>,
+  where: string,
+  rootDoc?: Record<string, unknown>,
+): void {
+  const effective = resolveLocalDefTarget(schema, rootDoc);
+  const declaredType = effective.type;
+  if (declaredType === undefined) return;
+  const types = Array.isArray(declaredType) ? declaredType : [declaredType];
+  const hasString = types.includes('string');
+  const hasArray = types.includes('array');
+  if (!hasString && !hasArray) {
+    throw new A2uiCatalogError(
+      `In ${where}, '${URL_CONTEXT_KEYWORD}' cannot be placed on a schema of type ${JSON.stringify(declaredType)}.`,
+    );
+  }
+  if (hasArray && !hasString && effective.items !== undefined) {
+    if (Array.isArray(effective.items)) {
+      throw new A2uiCatalogError(
+        `In ${where}, '${URL_CONTEXT_KEYWORD}' cannot be placed on a tuple-form array schema.`,
+      );
+    }
+    if (effective.items && typeof effective.items === 'object') {
+      const effectiveItems = resolveLocalDefTarget(
+        effective.items as Record<string, unknown>,
+        rootDoc,
+      );
+      const itemsType = effectiveItems.type;
+      if (itemsType !== undefined) {
+        const itemTypes = Array.isArray(itemsType) ? itemsType : [itemsType];
+        if (!itemTypes.includes('string')) {
+          throw new A2uiCatalogError(
+            `In ${where}, '${URL_CONTEXT_KEYWORD}' on an array schema requires string items, not ${JSON.stringify(itemsType)}.`,
+          );
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Checks every `x-a2ui-url-context` annotation in a catalog schema using a
+ * closed allow-list of supported placements: its value must be a known context,
+ * its declared `type` must be able to yield strings, and every non-`none` mark
+ * must sit only along supported schema paths (`properties`, nested
+ * `additionalProperties`, single-schema `items`, `allOf`, non-root `oneOf`/
+ * `anyOf`, and local `#/$defs/`/`#/definitions/` `$ref`s without sibling schema
+ * keywords).
+ *
+ * @param node The JSON Schema to check.
+ * @param where Where the schema is, for the error message.
+ * @param rootDoc Root catalog document for resolving local `#/` `$ref`s.
+ * @param unsupported Whether the current placement rejects non-`none` marks.
+ * @param visitedRefs Local `$ref` pointers already visited on this path.
+ * @param inComponentOrThemeRoot Whether `node` is a component/theme root (or
+ *   its top-level `allOf` member), where `additionalProperties`, `oneOf`, and
+ *   `anyOf` are not supported for URL marks.
+ * @throws {A2uiCatalogError} If an annotation has an unknown value or sits in
+ *   an unsupported placement.
+ */
+function assertUrlMarksSupported(
+  node: unknown,
+  where: string,
+  rootDoc?: Record<string, unknown>,
+  unsupported = false,
+  visitedRefs = new Set<string>(),
+  inComponentOrThemeRoot = false,
+  skipEnvelopeRefs = false,
+): void {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      assertUrlMarksSupported(
+        item,
+        where,
+        rootDoc,
+        unsupported,
+        visitedRefs,
+        inComponentOrThemeRoot,
+        skipEnvelopeRefs,
+      );
+    }
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  const schema = node as Record<string, unknown>;
+  const hasRef = typeof schema.$ref === 'string';
+  const isNonDefsLocalRef =
+    hasRef &&
+    (schema.$ref as string).startsWith('#/') &&
+    !(schema.$ref as string).startsWith('#/$defs/') &&
+    !(schema.$ref as string).startsWith('#/definitions/');
+  if (Object.hasOwn(schema, URL_CONTEXT_KEYWORD)) {
+    const value = schema[URL_CONTEXT_KEYWORD];
+    if (!isUrlContextAnnotation(value)) {
+      throw new A2uiCatalogError(
+        `In ${where}, '${URL_CONTEXT_KEYWORD}' must be 'media', 'navigation', 'embed' or ` +
+          `'none', not ${JSON.stringify(value)}.`,
+      );
+    }
+    if ((unsupported || isNonDefsLocalRef || inComponentOrThemeRoot) && value !== 'none') {
+      throw new A2uiCatalogError(
+        `In ${where}, '${URL_CONTEXT_KEYWORD}' cannot be used in this unsupported placement.`,
+      );
+    }
+    if (value !== 'none') {
+      assertMarkedSchemaTypeSupported(schema, where, rootDoc);
+    }
+  }
+  if (
+    hasRef &&
+    (schema.$ref as string).startsWith('#/') &&
+    !(
+      skipEnvelopeRefs &&
+      ((schema.$ref as string).startsWith('#/components/') ||
+        (schema.$ref as string).startsWith('#/functions/'))
+    ) &&
+    rootDoc &&
+    !visitedRefs.has(schema.$ref as string)
+  ) {
+    const refStr = schema.$ref as string;
+    const target = resolveJsonPointer(rootDoc, refStr);
+    if (target) {
+      const nextVisited = new Set(visitedRefs);
+      nextVisited.add(refStr);
+      assertUrlMarksSupported(
+        target,
+        where,
+        rootDoc,
+        unsupported || isNonDefsLocalRef,
+        nextVisited,
+        inComponentOrThemeRoot,
+        skipEnvelopeRefs,
+      );
+    }
+  }
+  const hasAllOf = Array.isArray(schema.allOf);
+  for (const [keyword, child] of Object.entries(schema)) {
+    if (DATA_KEYWORDS.has(keyword) || keyword === URL_CONTEXT_KEYWORD || keyword === '$ref') {
+      continue;
+    }
+    // Closed allow-list: only keywords whose runtime Zod conversion and binder
+    // traversal actually enforce URL marks stay supported. Any keyword beside
+    // `$ref` (other than metadata) is rejected because `$ref` short-circuits.
+    let keywordSupported = false;
+    if (!hasRef) {
+      if (keyword === 'properties') {
+        keywordSupported = true;
+      } else if (keyword === 'additionalProperties') {
+        keywordSupported =
+          !inComponentOrThemeRoot &&
+          !hasAllOf &&
+          typeof child === 'object' &&
+          child !== null &&
+          !Array.isArray(child);
+      } else if (keyword === 'items') {
+        keywordSupported = typeof child === 'object' && child !== null && !Array.isArray(child);
+      } else if (keyword === 'allOf') {
+        keywordSupported = Array.isArray(child);
+      } else if (keyword === 'oneOf' || keyword === 'anyOf') {
+        keywordSupported = !inComponentOrThemeRoot && Array.isArray(child);
+      }
+    } else if (REF_SIBLING_METADATA_KEYWORDS.has(keyword)) {
+      continue;
+    }
+    const childUnsupported = unsupported || !keywordSupported;
+    const childInRoot = inComponentOrThemeRoot && keyword === 'allOf';
+    if (
+      SCHEMA_MAP_KEYWORDS.has(keyword) &&
+      child &&
+      typeof child === 'object' &&
+      !Array.isArray(child)
+    ) {
+      for (const value of Object.values(child)) {
+        assertUrlMarksSupported(
+          value,
+          where,
+          rootDoc,
+          childUnsupported,
+          visitedRefs,
+          false,
+          skipEnvelopeRefs,
+        );
+      }
+    } else {
+      assertUrlMarksSupported(
+        child,
+        where,
+        rootDoc,
+        childUnsupported,
+        visitedRefs,
+        childInRoot,
+        skipEnvelopeRefs,
+      );
+    }
+  }
+}
+
+/**
+ * Converts a JSON Schema property definition into a runtime Zod schema,
+ * ignoring its `x-a2ui-url-context` annotation. See {@link convertPropertyToZod}.
+ */
+function convertPropertyShapeToZod(
+  propSchema: Record<string, unknown>,
+  rootDoc?: Record<string, unknown>,
+  visitedPointers = new Set<string>(),
+  defCache = new Map<string, z.ZodTypeAny>(),
+): z.ZodTypeAny {
   if (!propSchema || typeof propSchema !== 'object') {
     return z.unknown();
   }
@@ -487,10 +966,54 @@ function convertPropertyToZod(
     if (resolvedRef) return resolvedRef;
   }
 
-  // oneOf / anyOf inspection
-  if (Array.isArray(propSchema.oneOf) || Array.isArray(propSchema.anyOf)) {
+  // oneOf / anyOf inspection. When combined with sibling `properties`,
+  // `additionalProperties`, `items`, or `allOf`, intersect the union with the
+  // sibling schema so sibling URL marks are never dropped.
+  if (
+    (Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0) ||
+    (Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0)
+  ) {
+    const hasOneOf = Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0;
+    const hasAnyOf = Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0;
     const resolvedUnion = convertUnionToZod(propSchema, rootDoc, visitedPointers, defCache);
-    if (resolvedUnion) return resolvedUnion;
+    if (resolvedUnion) {
+      const hasSiblingConstraints =
+        (hasOneOf && hasAnyOf) ||
+        (typeof propSchema.properties === 'object' && propSchema.properties !== null) ||
+        (typeof propSchema.additionalProperties === 'object' &&
+          propSchema.additionalProperties !== null &&
+          !Array.isArray(propSchema.additionalProperties)) ||
+        (typeof propSchema.items === 'object' &&
+          propSchema.items !== null &&
+          !Array.isArray(propSchema.items)) ||
+        (Array.isArray(propSchema.allOf) && propSchema.allOf.length > 0);
+      if (hasSiblingConstraints) {
+        const rest: Record<string, unknown> = {...propSchema};
+        if (hasOneOf) {
+          delete rest.oneOf;
+        } else {
+          delete rest.anyOf;
+        }
+        delete rest.default;
+        delete rest.description;
+        delete rest.not;
+        delete rest[URL_CONTEXT_KEYWORD];
+        const siblingZod = convertPropertyShapeToZod(
+          rest,
+          rootDoc,
+          new Set(visitedPointers),
+          defCache,
+        );
+        return finalizePropertyZod(
+          siblingZod.and(resolvedUnion),
+          propSchema,
+          rootDoc,
+          visitedPointers,
+          defCache,
+        );
+      }
+      return resolvedUnion;
+    }
   }
 
   // allOf inspection
@@ -509,6 +1032,26 @@ function convertPropertyToZod(
   if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
     const enumZod = convertEnumToZod(propSchema.enum);
     return finalizePropertyZod(enumZod, propSchema, rootDoc, visitedPointers, defCache);
+  }
+
+  // Type arrays (e.g. `["string", "null"]`, `["object", "null"]`, `["array", "null"]`)
+  if (Array.isArray(propSchema.type)) {
+    const typeNames = propSchema.type.filter((t): t is string => typeof t === 'string');
+    if (typeNames.length > 0) {
+      const rest: Record<string, unknown> = {...propSchema};
+      delete rest.default;
+      delete rest.description;
+      delete rest.not;
+      delete rest[URL_CONTEXT_KEYWORD];
+      const branches = typeNames.map(t =>
+        convertPropertyShapeToZod({...rest, type: t}, rootDoc, new Set(visitedPointers), defCache),
+      );
+      const unionZod =
+        branches.length === 1
+          ? branches[0]
+          : z.union(branches as [z.ZodTypeAny, z.ZodTypeAny, ...z.ZodTypeAny[]]);
+      return finalizePropertyZod(unionZod, propSchema, rootDoc, visitedPointers, defCache);
+    }
   }
 
   // Arrays
@@ -589,6 +1132,9 @@ function convertPropertyToZod(
     case 'boolean': {
       return finalizePropertyZod(z.boolean(), propSchema, rootDoc, visitedPointers, defCache);
     }
+    case 'null': {
+      return finalizePropertyZod(z.null(), propSchema, rootDoc, visitedPointers, defCache);
+    }
     case 'object': {
       // An inline object that declares its properties is converted structurally
       // rather than collapsed to an opaque record. Without this, a child
@@ -612,15 +1158,40 @@ function convertPropertyToZod(
             defCache,
           ),
         );
+        const additionalSchema =
+          typeof propSchema.additionalProperties === 'object' &&
+          propSchema.additionalProperties !== null &&
+          !Array.isArray(propSchema.additionalProperties)
+            ? convertPropertyToZod(
+                propSchema.additionalProperties as Record<string, unknown>,
+                rootDoc,
+                visitedPointers,
+                defCache,
+              )
+            : undefined;
+        const baseObjWithCatchall = additionalSchema ? baseObj.catchall(additionalSchema) : baseObj;
         const forbidExtra =
           propSchema.additionalProperties === false || propSchema.unevaluatedProperties === false;
         obj = closeObjectSchema(
-          baseObj,
+          baseObjWithCatchall,
           [propSchema],
           forbidExtra,
           rootDoc,
           visitedPointers,
           defCache,
+        );
+      } else if (
+        typeof propSchema.additionalProperties === 'object' &&
+        propSchema.additionalProperties !== null &&
+        !Array.isArray(propSchema.additionalProperties)
+      ) {
+        obj = z.record(
+          convertPropertyToZod(
+            propSchema.additionalProperties as Record<string, unknown>,
+            rootDoc,
+            visitedPointers,
+            defCache,
+          ),
         );
       } else {
         obj = z.record(z.unknown());
@@ -628,6 +1199,49 @@ function convertPropertyToZod(
       return finalizePropertyZod(obj, propSchema, rootDoc, visitedPointers, defCache);
     }
     default: {
+      if (propSchema.type === undefined) {
+        const hasObjectKeywords =
+          (typeof propSchema.properties === 'object' && propSchema.properties !== null) ||
+          (typeof propSchema.additionalProperties === 'object' &&
+            propSchema.additionalProperties !== null &&
+            !Array.isArray(propSchema.additionalProperties));
+        const hasArrayKeywords =
+          typeof propSchema.items === 'object' &&
+          propSchema.items !== null &&
+          !Array.isArray(propSchema.items);
+        if (hasObjectKeywords || hasArrayKeywords) {
+          const rest: Record<string, unknown> = {...propSchema};
+          delete rest.default;
+          delete rest.description;
+          delete rest.not;
+          delete rest[URL_CONTEXT_KEYWORD];
+          const objectBranch = hasObjectKeywords
+            ? convertPropertyShapeToZod(
+                {...rest, type: 'object'},
+                rootDoc,
+                new Set(visitedPointers),
+                defCache,
+              )
+            : z.record(z.unknown());
+          const arrayBranch = hasArrayKeywords
+            ? convertPropertyShapeToZod(
+                {...rest, type: 'array'},
+                rootDoc,
+                new Set(visitedPointers),
+                defCache,
+              )
+            : z.array(z.unknown());
+          const inferredUnion = z.union([
+            objectBranch,
+            arrayBranch,
+            z.string(),
+            z.number(),
+            z.boolean(),
+            z.null(),
+          ]);
+          return finalizePropertyZod(inferredUnion, propSchema, rootDoc, visitedPointers, defCache);
+        }
+      }
       return finalizePropertyZod(z.unknown(), propSchema, rootDoc, visitedPointers, defCache);
     }
   }
@@ -897,6 +1511,31 @@ function collectComponentSubSchemas(
   const local: ComponentSubSchema[] = [];
   const inline: ComponentSubSchema[] = [];
 
+  if (typeof schema.$ref === 'string') {
+    const ref = schema.$ref;
+    if (ref.includes('common_types.json') && ref.includes('ComponentCommon')) {
+      mixins.push({kind: 'zod', properties: componentCommonMixinProperties(isAtLeastV10)});
+    } else if (ref.startsWith('#/')) {
+      if (!visitedPointers.has(ref)) {
+        visitedPointers.add(ref);
+        const target = resolveJsonPointer(rootDoc, ref);
+        if (target) {
+          local.push(...collectComponentSubSchemas(target, rootDoc, visitedPointers, isAtLeastV10));
+        }
+      }
+    } else {
+      const mirror = resolveProtocolRef(ref);
+      if (mirror instanceof z.ZodObject) {
+        const properties: Record<string, z.ZodTypeAny> = {};
+        for (const [key, prop] of Object.entries(mirror.shape as z.ZodRawShape)) {
+          if (!isAtLeastV10 && key.startsWith('@')) continue;
+          properties[key] = markStandardMixinSchema(prop);
+        }
+        mixins.push({kind: 'zod', properties});
+      }
+    }
+  }
+
   if (Array.isArray(schema.allOf)) {
     for (const sub of schema.allOf) {
       if (!sub || typeof sub !== 'object') continue;
@@ -984,7 +1623,9 @@ function convertComponentJsonSchemaToZod(
         if (omitEnvelopeFields && isEnvelopeField(propName)) {
           continue;
         }
-        shape[propName] = propSchema;
+        shape[propName] = Object.hasOwn(shape, propName)
+          ? mergePropertyZod(shape[propName], propSchema)
+          : propSchema;
       }
       continue;
     }
@@ -996,7 +1637,7 @@ function convertComponentJsonSchemaToZod(
       undefined,
       defCache,
     );
-    Object.assign(shape, propShape);
+    assignMergedShape(shape, propShape);
   }
 
   const obj = z.object(shape);
@@ -1549,8 +2190,47 @@ function parseCatalogComponents(
   const components: ComponentApi[] = [];
   const defCache = new Map<string, z.ZodTypeAny>();
 
+  const defsMap = catalogSchema['$defs'];
+  if (defsMap && typeof defsMap === 'object' && !Array.isArray(defsMap)) {
+    for (const [defName, defSchema] of Object.entries(defsMap)) {
+      const isEnvelopeUnion = defName === 'anyComponent' || defName === 'anyFunction';
+      assertUrlMarksSupported(
+        defSchema,
+        `catalog $defs.${defName}`,
+        catalogSchema,
+        isEnvelopeUnion,
+        new Set(),
+        false,
+        isEnvelopeUnion,
+      );
+    }
+  }
+  const definitionsMap = catalogSchema['definitions'];
+  if (definitionsMap && typeof definitionsMap === 'object' && !Array.isArray(definitionsMap)) {
+    for (const [defName, defSchema] of Object.entries(definitionsMap)) {
+      const isEnvelopeUnion = defName === 'anyComponent' || defName === 'anyFunction';
+      assertUrlMarksSupported(
+        defSchema,
+        `catalog definitions.${defName}`,
+        catalogSchema,
+        isEnvelopeUnion,
+        new Set(),
+        false,
+        isEnvelopeUnion,
+      );
+    }
+  }
+  const rawFunctions = catalogSchema['functions'];
+  if (Array.isArray(rawFunctions)) {
+    assertUrlMarksSupported(rawFunctions, 'catalog functions', catalogSchema, true);
+  } else if (rawFunctions && typeof rawFunctions === 'object') {
+    for (const [fnName, fnSchema] of Object.entries(rawFunctions)) {
+      assertUrlMarksSupported(fnSchema, `catalog function '${fnName}'`, catalogSchema, true);
+    }
+  }
   for (const [name, rawCompSchema] of Object.entries(componentsMap)) {
     const rawComp = (rawCompSchema as Record<string, unknown>) || {};
+    assertUrlMarksSupported(rawComp, `component '${name}'`, catalogSchema, false, new Set(), true);
     if (atLeastV10) {
       assertUax31Identifier(name, `component identifier: '${name}'`);
       const props = rawComp.properties;
@@ -1617,6 +2297,14 @@ function parseThemeSchema(
       'properties' in rawThemeObj || 'allOf' in rawThemeObj || rawThemeObj.type === 'object'
         ? rawThemeObj
         : {type: 'object', properties: rawThemeObj};
+    assertUrlMarksSupported(
+      normalizedThemeSchema,
+      'catalog theme',
+      catalogSchema,
+      false,
+      new Set(),
+      true,
+    );
     const themeZod = convertComponentJsonSchemaToZod(normalizedThemeSchema, catalogSchema, false);
     // Unlike a component, a theme is open unless its author closes it, as JSON
     // Schema itself defaults.

@@ -17,6 +17,7 @@
 import {z} from 'zod';
 
 import {componentMixinLayout} from '../catalog/component_envelope.js';
+import {getSpecAnnotation, URL_CONTEXT_KEYWORD} from '../catalog/spec_annotations.js';
 import {
   coerceDynamicBoolean,
   isDynamicBooleanSchema,
@@ -25,6 +26,14 @@ import {ActionDispatchOptions} from '../common/metadata.js';
 import {isAtLeastVersion} from '../common/semver.js';
 import {findFailedArgument, isThenable, settleDeep} from '../common/settle_deep.js';
 import {effect, getValue, peekValue} from '../reactivity/signals.js';
+import {
+  isUrlContextAnnotation,
+  strictestUrlContext,
+  urlContextOf,
+  type IsUrlString,
+  type ResolveUrlBranches,
+} from '../security/url_schema.js';
+import type {UrlContext, UrlContextAnnotation} from '../security/url_security_policy.js';
 import {type ChildRefKind} from '../types/child-ref-helpers.js';
 import {
   AccessibilityAttributesSchema,
@@ -82,15 +91,31 @@ interface CheckRuleResult {
  * - STATIC: A primitive value that requires no reactive subscription or
  *   resolution.
  * - OBJECT / ARRAY: Recursive traversal nodes for complex nested schemas.
+ *
+ * A DYNAMIC, STATIC or ARRAY node may carry the `urlContext` its schema
+ * declares (see `mediaUrl()`), in which case the binder passes every resolved
+ * string value (for an ARRAY node, every item and a non-list value) through
+ * the surface's URL security policy.
  */
 export type BehaviorNode =
-  | {type: 'DYNAMIC'; isBoolean?: boolean; isString?: boolean}
+  | {
+      type: 'DYNAMIC';
+      isBoolean?: boolean;
+      isString?: boolean;
+      urlContext?: UrlContextAnnotation;
+      nestedBehavior?: BehaviorNode;
+    }
   | {type: 'ACTION'}
   | {type: 'STRUCTURAL'}
   | {type: 'CHECKABLE'}
-  | {type: 'STATIC'}
+  | {type: 'STATIC'; urlContext?: UrlContextAnnotation; nestedBehavior?: BehaviorNode}
   | {type: 'OBJECT'; shape: Record<string, BehaviorNode>; catchall?: BehaviorNode}
-  | {type: 'ARRAY'; element: BehaviorNode; templateFallback?: boolean};
+  | {
+      type: 'ARRAY';
+      element: BehaviorNode;
+      templateFallback?: boolean;
+      urlContext?: UrlContextAnnotation;
+    };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null) return false;
@@ -127,14 +152,23 @@ const CHILD_REF_STATIC_NODE: BehaviorNode = Object.freeze({type: 'STATIC' as con
 function hasActiveBehavior(node: BehaviorNode): boolean {
   switch (node.type) {
     case 'STATIC':
-      return false;
+      return (
+        isUrlContext(node.urlContext) ||
+        node.nestedBehavior !== undefined ||
+        lazyBehaviorTargets.has(node) ||
+        containerUnionTargets.has(node)
+      );
     case 'DYNAMIC':
     case 'ACTION':
     case 'STRUCTURAL':
     case 'CHECKABLE':
       return true;
     case 'ARRAY':
-      return Boolean(node.templateFallback) || hasActiveBehavior(node.element);
+      return (
+        Boolean(node.templateFallback) ||
+        isUrlContext(node.urlContext) ||
+        hasActiveBehavior(node.element)
+      );
     case 'OBJECT':
       return (
         (node.catchall !== undefined && hasActiveBehavior(node.catchall)) ||
@@ -146,6 +180,85 @@ function hasActiveBehavior(node: BehaviorNode): boolean {
 const DEFAULT_OPTIONS_CACHE_KEY = {};
 const behaviorCache = new WeakMap<object, WeakMap<z.ZodTypeAny, BehaviorNode>>();
 const componentBehaviorCache = new WeakMap<object, WeakMap<z.ZodTypeAny, BehaviorNode>>();
+const fieldBehaviorCache = new WeakMap<object, WeakMap<z.ZodTypeAny, BehaviorNode>>();
+const arrayFieldBehaviorCache = new WeakMap<object, WeakMap<z.ZodTypeAny, BehaviorNode>>();
+/**
+ * Maps cycle-breaking `{type: 'STATIC'}` nodes produced for recursive `z.lazy`
+ * schemas back to a lazy resolver for the target schema's `BehaviorNode`. Kept
+ * out-of-band so the public `BehaviorNode` shape stays `{type: 'STATIC'}`.
+ */
+const lazyBehaviorTargets = new WeakMap<BehaviorNode, () => BehaviorNode>();
+/**
+ * Maps a `{type: 'STATIC'}` placeholder representing a union of an `OBJECT`
+ * branch and an `ARRAY` branch to both branches so `filterNestedUrls` can
+ * dispatch by `Array.isArray(value)` without widening the `BehaviorNode` union.
+ */
+const containerUnionTargets = new WeakMap<
+  BehaviorNode,
+  {object: ObjectBehaviorNode; array: Extract<BehaviorNode, {type: 'ARRAY'}>}
+>();
+/**
+ * Marks `DYNAMIC` nodes produced from `DynamicStringList` schemas so array
+ * elements whose schema is itself a `DynamicStringList` filter nested string
+ * arrays while unmarked nested arrays are left untouched.
+ */
+const dynamicStringListNodes = new WeakSet<BehaviorNode>();
+
+function mergeStaticNodes(left: BehaviorNode, right: BehaviorNode): BehaviorNode {
+  if (left === CHILD_REF_STATIC_NODE || right === CHILD_REF_STATIC_NODE) {
+    return CHILD_REF_STATIC_NODE;
+  }
+  const leftNested =
+    left.type === 'STATIC' && left.nestedBehavior !== undefined
+      ? left.nestedBehavior
+      : lazyBehaviorTargets.has(left) || containerUnionTargets.has(left)
+        ? left
+        : undefined;
+  const rightNested =
+    right.type === 'STATIC' && right.nestedBehavior !== undefined
+      ? right.nestedBehavior
+      : lazyBehaviorTargets.has(right) || containerUnionTargets.has(right)
+        ? right
+        : undefined;
+  if (leftNested === left && rightNested === right) {
+    return mergeContainerUrlBehaviors([left, right]) ?? {type: 'STATIC'};
+  }
+  const combinedNested = combineOptionalBehaviors(leftNested, rightNested);
+  if (combinedNested === left || combinedNested === right) {
+    return combinedNested;
+  }
+  return combinedNested ? {type: 'STATIC', nestedBehavior: combinedNested} : {type: 'STATIC'};
+}
+
+function getCachedFieldBehavior(
+  schema: z.ZodTypeAny,
+  options?: ChildRefAnalysisOptions,
+  inArray = false,
+): BehaviorNode {
+  const store = inArray ? arrayFieldBehaviorCache : fieldBehaviorCache;
+  const cache = getOptionsBehaviorCache(store, options);
+  const cached = cache.get(schema);
+  if (cached) {
+    return cached;
+  }
+  const computed = getFieldBehavior(schema, new Set(), options, inArray);
+  cache.set(schema, computed);
+  return computed;
+}
+
+function unwrapLazyBehavior(node: BehaviorNode): BehaviorNode | undefined {
+  let current = node;
+  let resolver = lazyBehaviorTargets.get(current);
+  if (!resolver) return current;
+  const seen = new Set<BehaviorNode>();
+  while (resolver) {
+    if (seen.has(current)) return undefined;
+    seen.add(current);
+    current = resolver();
+    resolver = lazyBehaviorTargets.get(current);
+  }
+  return current;
+}
 
 function getOptionsBehaviorCache(
   store: WeakMap<object, WeakMap<z.ZodTypeAny, BehaviorNode>>,
@@ -164,7 +277,7 @@ function makeObjectBehavior(
   shape: Record<string, BehaviorNode>,
   catchall?: BehaviorNode,
 ): ObjectBehaviorNode {
-  return catchall && catchall.type !== 'STATIC'
+  return catchall && hasActiveBehavior(catchall)
     ? {type: 'OBJECT', shape, catchall}
     : {type: 'OBJECT', shape};
 }
@@ -199,7 +312,7 @@ function augmentRootObjectShape(
       const current = nextShape[key];
       nextShape[key] =
         current?.type === 'ARRAY' && hasActiveBehavior(current.element)
-          ? {type: 'ARRAY', element: current.element, templateFallback: true}
+          ? {...current, templateFallback: true}
           : {type: 'STRUCTURAL'};
     } else if (
       refKind.kind === 'nested' &&
@@ -543,6 +656,7 @@ function hasStringLeaf(option: z.ZodTypeAny): boolean {
 
 function matchUnionBehavior(
   unionOptions: z.ZodTypeAny[],
+  visited: Set<z.ZodTypeAny>,
   options?: ChildRefAnalysisOptions,
 ): BehaviorNode | undefined {
   const flatOptions = flattenUnionOptions(unionOptions);
@@ -570,7 +684,50 @@ function matchUnionBehavior(
       literalOptions.some(hasStringLeaf);
     const isString =
       !hasNonStringDynamic && hasStringSource && literalOptions.every(isStringOrNullishOption);
-    return isString ? {type: 'DYNAMIC', isString: true} : {type: 'DYNAMIC'};
+    let scalarUrlCtx: UrlContextAnnotation | undefined;
+    for (const opt of dynamicOptions) {
+      scalarUrlCtx = strictestUrlContext(scalarUrlCtx, urlContextOf(opt));
+    }
+    for (const opt of literalOptions) {
+      const optTypeName = unwrapZodField(opt).schema?._def?.typeName as string | undefined;
+      if (
+        optTypeName !== 'ZodArray' &&
+        optTypeName !== 'ZodObject' &&
+        optTypeName !== 'ZodRecord' &&
+        optTypeName !== 'ZodIntersection' &&
+        optTypeName !== 'ZodPipeline'
+      ) {
+        scalarUrlCtx = strictestUrlContext(scalarUrlCtx, urlContextOf(opt));
+      }
+    }
+    const nestedBehavior = mergeNestedUrlBehaviors(
+      literalOptions,
+      visited,
+      options,
+      scalarUrlCtx !== undefined,
+    );
+    const baseNode: BehaviorNode = nestedBehavior
+      ? isString
+        ? {type: 'DYNAMIC', isString: true, nestedBehavior}
+        : {type: 'DYNAMIC', nestedBehavior}
+      : isString
+        ? {type: 'DYNAMIC', isString: true}
+        : {type: 'DYNAMIC'};
+    const isListDynamic =
+      dynamicOptions.some(opt => getRefDefName(opt) === 'DynamicStringList') ||
+      (nestedBehavior === undefined &&
+        literalOptions.some(opt => {
+          const schema = unwrapZodField(opt).schema;
+          if ((schema?._def?.typeName as string | undefined) !== 'ZodArray') return false;
+          const elemType = (schema._def as {type?: z.ZodTypeAny}).type;
+          if (!elemType) return false;
+          const elemName = unwrapZodField(elemType).schema?._def?.typeName as string | undefined;
+          return elemName === 'ZodString';
+        }));
+    if (isListDynamic) {
+      dynamicStringListNodes.add(baseNode);
+    }
+    return scalarUrlCtx !== undefined ? withUrlContext(baseNode, scalarUrlCtx) : baseNode;
   }
   if (
     flatOptions.some(opt => isChildListOption(opt, options)) ||
@@ -590,7 +747,7 @@ function mergePropertyWithCatchall(
     return CHILD_REF_STATIC_NODE;
   }
   if (explicitVal.type === 'STATIC') {
-    return catchallVal;
+    return withUrlContext(catchallVal, explicitVal.urlContext);
   }
   if (
     explicitVal.type === 'OBJECT' ||
@@ -613,13 +770,84 @@ const BEHAVIOR_PRECEDENCE: Record<BehaviorNode['type'], number> = {
 };
 
 function mergeIntersectedBehaviors(left: BehaviorNode, right: BehaviorNode): BehaviorNode {
-  if (left.type === 'STATIC' && right.type === 'STATIC') {
-    return left === CHILD_REF_STATIC_NODE || right === CHILD_REF_STATIC_NODE
-      ? CHILD_REF_STATIC_NODE
-      : {type: 'STATIC'};
+  return withUrlContext(
+    mergeIntersectedBehaviorsIgnoringUrl(left, right),
+    strictestUrlContext(urlContextOfNode(left), urlContextOfNode(right)),
+  );
+}
+
+function intersectNestedWithContainer(
+  nested: BehaviorNode,
+  container: ObjectBehaviorNode | Extract<BehaviorNode, {type: 'ARRAY'}>,
+  containerFirst: boolean,
+): BehaviorNode {
+  const unionTarget = containerUnionTargets.get(nested);
+  if (unionTarget) {
+    const branch = container.type === 'OBJECT' ? unionTarget.object : unionTarget.array;
+    return containerFirst
+      ? mergeIntersectedBehaviors(container, branch)
+      : mergeIntersectedBehaviors(branch, container);
   }
-  if (left.type === 'STATIC') return right;
-  if (right.type === 'STATIC') return left;
+  if (lazyBehaviorTargets.has(nested)) {
+    const combinedLazy: BehaviorNode = {type: 'STATIC'};
+    lazyBehaviorTargets.set(combinedLazy, () => {
+      const target = unwrapLazyBehavior(nested);
+      if (!target) return container;
+      return containerFirst
+        ? mergeIntersectedBehaviors(container, target)
+        : mergeIntersectedBehaviors(target, container);
+    });
+    return combinedLazy;
+  }
+  if (nested.type === container.type) {
+    return containerFirst
+      ? mergeIntersectedBehaviors(container, nested)
+      : mergeIntersectedBehaviors(nested, container);
+  }
+  return container;
+}
+
+function mergeIntersectedBehaviorsIgnoringUrl(
+  left: BehaviorNode,
+  right: BehaviorNode,
+): BehaviorNode {
+  if (left.type === 'STATIC' && right.type === 'STATIC') {
+    return mergeStaticNodes(left, right);
+  }
+  if (left.type === 'STATIC') {
+    const leftNested =
+      left.nestedBehavior ??
+      (lazyBehaviorTargets.has(left) || containerUnionTargets.has(left) ? left : undefined);
+    if (leftNested !== undefined) {
+      if (right.type === 'DYNAMIC') {
+        const nestedBehavior = combineOptionalBehaviors(leftNested, right.nestedBehavior);
+        const merged: BehaviorNode = nestedBehavior ? {...right, nestedBehavior} : right;
+        if (dynamicStringListNodes.has(right)) dynamicStringListNodes.add(merged);
+        return merged;
+      }
+      if (right.type === 'OBJECT' || right.type === 'ARRAY') {
+        return intersectNestedWithContainer(leftNested, right, false);
+      }
+    }
+    return right;
+  }
+  if (right.type === 'STATIC') {
+    const rightNested =
+      right.nestedBehavior ??
+      (lazyBehaviorTargets.has(right) || containerUnionTargets.has(right) ? right : undefined);
+    if (rightNested !== undefined) {
+      if (left.type === 'DYNAMIC') {
+        const nestedBehavior = combineOptionalBehaviors(left.nestedBehavior, rightNested);
+        const merged: BehaviorNode = nestedBehavior ? {...left, nestedBehavior} : left;
+        if (dynamicStringListNodes.has(left)) dynamicStringListNodes.add(merged);
+        return merged;
+      }
+      if (left.type === 'OBJECT' || left.type === 'ARRAY') {
+        return intersectNestedWithContainer(rightNested, left, true);
+      }
+    }
+    return left;
+  }
   if (left.type === 'OBJECT' && right.type === 'OBJECT') {
     const allKeys = new Set<string>([...Object.keys(left.shape), ...Object.keys(right.shape)]);
     const shape: Record<string, BehaviorNode> = {};
@@ -655,13 +883,23 @@ function mergeIntersectedBehaviors(left: BehaviorNode, right: BehaviorNode): Beh
       : {type: 'ARRAY', element};
   }
   if (left.type === 'DYNAMIC' && right.type === 'DYNAMIC') {
-    if (left.isBoolean || right.isBoolean) {
-      return {type: 'DYNAMIC', isBoolean: true};
+    const nestedBehavior = combineOptionalBehaviors(left.nestedBehavior, right.nestedBehavior);
+    const merged: BehaviorNode =
+      left.isBoolean || right.isBoolean
+        ? nestedBehavior
+          ? {type: 'DYNAMIC', isBoolean: true, nestedBehavior}
+          : {type: 'DYNAMIC', isBoolean: true}
+        : left.isString || right.isString
+          ? nestedBehavior
+            ? {type: 'DYNAMIC', isString: true, nestedBehavior}
+            : {type: 'DYNAMIC', isString: true}
+          : nestedBehavior
+            ? {type: 'DYNAMIC', nestedBehavior}
+            : {type: 'DYNAMIC'};
+    if (dynamicStringListNodes.has(left) || dynamicStringListNodes.has(right)) {
+      dynamicStringListNodes.add(merged);
     }
-    if (left.isString || right.isString) {
-      return {type: 'DYNAMIC', isString: true};
-    }
-    return {type: 'DYNAMIC'};
+    return merged;
   }
   if (!hasActiveBehavior(left) && hasActiveBehavior(right)) {
     return right;
@@ -673,6 +911,16 @@ function mergeIntersectedBehaviors(left: BehaviorNode, right: BehaviorNode): Beh
 }
 
 function mergeUnionPropertyBehaviors(left: BehaviorNode, right: BehaviorNode): BehaviorNode {
+  return withUrlContext(
+    mergeUnionPropertyBehaviorsIgnoringUrl(left, right),
+    strictestUrlContext(urlContextOfNode(left), urlContextOfNode(right)),
+  );
+}
+
+function mergeUnionPropertyBehaviorsIgnoringUrl(
+  left: BehaviorNode,
+  right: BehaviorNode,
+): BehaviorNode {
   if (left.type === right.type) {
     if (left.type === 'OBJECT' && right.type === 'OBJECT') {
       return mergeUnionObjectBehaviors([left, right]);
@@ -684,17 +932,28 @@ function mergeUnionPropertyBehaviors(left: BehaviorNode, right: BehaviorNode): B
         : {type: 'ARRAY', element};
     }
     if (left.type === 'DYNAMIC' && right.type === 'DYNAMIC') {
-      if (left.isBoolean && right.isBoolean) {
-        return {type: 'DYNAMIC', isBoolean: true};
+      const nestedBehavior = combineOptionalBehaviors(left.nestedBehavior, right.nestedBehavior);
+      const merged: BehaviorNode =
+        left.isBoolean && right.isBoolean
+          ? nestedBehavior
+            ? {type: 'DYNAMIC', isBoolean: true, nestedBehavior}
+            : {type: 'DYNAMIC', isBoolean: true}
+          : left.isString && right.isString
+            ? nestedBehavior
+              ? {type: 'DYNAMIC', isString: true, nestedBehavior}
+              : {type: 'DYNAMIC', isString: true}
+            : nestedBehavior
+              ? {type: 'DYNAMIC', nestedBehavior}
+              : {type: 'DYNAMIC'};
+      if (dynamicStringListNodes.has(left) || dynamicStringListNodes.has(right)) {
+        dynamicStringListNodes.add(merged);
       }
-      if (left.isString && right.isString) {
-        return {type: 'DYNAMIC', isString: true};
-      }
-      return {type: 'DYNAMIC'};
+      return merged;
     }
-    return left === CHILD_REF_STATIC_NODE || right === CHILD_REF_STATIC_NODE
-      ? CHILD_REF_STATIC_NODE
-      : left;
+    if (left.type === 'STATIC' && right.type === 'STATIC') {
+      return mergeStaticNodes(left, right);
+    }
+    return left;
   }
   if (left.type === 'STRUCTURAL' && right.type === 'ARRAY') {
     return hasActiveBehavior(right.element)
@@ -707,10 +966,69 @@ function mergeUnionPropertyBehaviors(left: BehaviorNode, right: BehaviorNode): B
       : {type: 'STRUCTURAL'};
   }
   if (left.type === 'STATIC') {
-    return right.type === 'DYNAMIC' ? {type: 'DYNAMIC'} : right;
+    const leftNested =
+      left.nestedBehavior ??
+      (lazyBehaviorTargets.has(left) || containerUnionTargets.has(left) ? left : undefined);
+    if (right.type === 'DYNAMIC') {
+      const nestedBehavior = combineOptionalBehaviors(leftNested, right.nestedBehavior);
+      const merged: BehaviorNode = nestedBehavior
+        ? {type: 'DYNAMIC', nestedBehavior}
+        : {type: 'DYNAMIC'};
+      if (dynamicStringListNodes.has(right)) dynamicStringListNodes.add(merged);
+      return merged;
+    }
+    if (leftNested && (right.type === 'OBJECT' || right.type === 'ARRAY')) {
+      const combined = mergeContainerUrlBehaviors([leftNested, right]);
+      return combined ? {type: 'STATIC', nestedBehavior: combined} : right;
+    }
+    return right;
   }
   if (right.type === 'STATIC') {
-    return left.type === 'DYNAMIC' ? {type: 'DYNAMIC'} : left;
+    const rightNested =
+      right.nestedBehavior ??
+      (lazyBehaviorTargets.has(right) || containerUnionTargets.has(right) ? right : undefined);
+    if (left.type === 'DYNAMIC') {
+      const nestedBehavior = combineOptionalBehaviors(left.nestedBehavior, rightNested);
+      const merged: BehaviorNode = nestedBehavior
+        ? {type: 'DYNAMIC', nestedBehavior}
+        : {type: 'DYNAMIC'};
+      if (dynamicStringListNodes.has(left)) dynamicStringListNodes.add(merged);
+      return merged;
+    }
+    if (rightNested && (left.type === 'OBJECT' || left.type === 'ARRAY')) {
+      const combined = mergeContainerUrlBehaviors([left, rightNested]);
+      return combined ? {type: 'STATIC', nestedBehavior: combined} : left;
+    }
+    return left;
+  }
+  if (
+    (left.type === 'OBJECT' && right.type === 'ARRAY') ||
+    (left.type === 'ARRAY' && right.type === 'OBJECT')
+  ) {
+    const combined = mergeContainerUrlBehaviors([left, right]);
+    return combined ? {type: 'STATIC', nestedBehavior: combined} : {type: 'STATIC'};
+  }
+  if (left.type === 'DYNAMIC' && (right.type === 'OBJECT' || right.type === 'ARRAY')) {
+    const nestedBehavior = combineOptionalBehaviors(
+      left.nestedBehavior,
+      hasUrlContext(right) ? right : undefined,
+    );
+    const merged: BehaviorNode = nestedBehavior
+      ? {type: 'DYNAMIC', nestedBehavior}
+      : {type: 'DYNAMIC'};
+    if (dynamicStringListNodes.has(left)) dynamicStringListNodes.add(merged);
+    return merged;
+  }
+  if (right.type === 'DYNAMIC' && (left.type === 'OBJECT' || left.type === 'ARRAY')) {
+    const nestedBehavior = combineOptionalBehaviors(
+      hasUrlContext(left) ? left : undefined,
+      right.nestedBehavior,
+    );
+    const merged: BehaviorNode = nestedBehavior
+      ? {type: 'DYNAMIC', nestedBehavior}
+      : {type: 'DYNAMIC'};
+    if (dynamicStringListNodes.has(right)) dynamicStringListNodes.add(merged);
+    return merged;
   }
   return {type: 'STATIC'};
 }
@@ -736,7 +1054,10 @@ function mergeUnionObjectBehaviors(objects: ObjectBehaviorNode[]): ObjectBehavio
       }
     }
     if (acc !== undefined) {
-      mergedShape[key] = acc.type === 'STATIC' && hasChildRef ? CHILD_REF_STATIC_NODE : acc;
+      mergedShape[key] =
+        acc.type === 'STATIC' && !hasActiveBehavior(acc) && hasChildRef
+          ? CHILD_REF_STATIC_NODE
+          : acc;
     }
   }
   let mergedCatchall: BehaviorNode | undefined;
@@ -866,9 +1187,12 @@ function filterPipedBehavior(
       visited,
       ignoreInConstraints,
     );
-    return behavior.templateFallback
-      ? {type: 'ARRAY', element, templateFallback: true}
-      : {type: 'ARRAY', element};
+    return withUrlContext(
+      behavior.templateFallback
+        ? {type: 'ARRAY', element, templateFallback: true}
+        : {type: 'ARRAY', element},
+      behavior.urlContext,
+    );
   }
   return behavior;
 }
@@ -883,13 +1207,50 @@ function pipeBehaviors(
   const inBehavior = getFieldBehavior(inSchema, visited, options);
   const outBehavior = getFieldBehavior(outSchema, visited, options);
   if (inField.hasTransform) {
-    if (!canSchemaHoldObjectOrArray(inSchema) && !hasActiveBehavior(inBehavior)) {
-      return inBehavior;
+    if (!canSchemaHoldObjectOrArray(inSchema)) {
+      return withUrlContext(inBehavior, urlContextOfNode(outBehavior));
     }
-    const combined =
-      inBehavior.type === 'OBJECT' || inBehavior.type === 'ARRAY' || !hasActiveBehavior(inBehavior)
-        ? mergeIntersectedBehaviors(inBehavior, outBehavior)
-        : inBehavior;
+    let combined: BehaviorNode;
+    if (
+      inBehavior.type === 'OBJECT' ||
+      inBehavior.type === 'ARRAY' ||
+      !hasActiveBehavior(inBehavior) ||
+      (inBehavior.type === 'STATIC' && outBehavior.type === 'STATIC')
+    ) {
+      combined = mergeIntersectedBehaviors(inBehavior, outBehavior);
+    } else {
+      const inWithUrl = withUrlContext(inBehavior, urlContextOfNode(outBehavior));
+      const outNested =
+        (outBehavior.type === 'OBJECT' || outBehavior.type === 'ARRAY') &&
+        hasUrlContext(outBehavior)
+          ? outBehavior
+          : outBehavior.type === 'STATIC' || outBehavior.type === 'DYNAMIC'
+            ? (outBehavior.nestedBehavior ??
+              (lazyBehaviorTargets.has(outBehavior) || containerUnionTargets.has(outBehavior)
+                ? outBehavior
+                : undefined))
+            : undefined;
+      if (outNested && (inWithUrl.type === 'STATIC' || inWithUrl.type === 'DYNAMIC')) {
+        const inNested =
+          inWithUrl.nestedBehavior ??
+          (lazyBehaviorTargets.has(inWithUrl) || containerUnionTargets.has(inWithUrl)
+            ? inWithUrl
+            : undefined);
+        const nestedBehavior = combineOptionalBehaviors(inNested, outNested);
+        if (
+          inNested === inWithUrl &&
+          nestedBehavior !== undefined &&
+          lazyBehaviorTargets.has(nestedBehavior)
+        ) {
+          combined = withUrlContext(nestedBehavior, urlContextOfNode(inWithUrl));
+        } else {
+          combined = nestedBehavior ? {...inWithUrl, nestedBehavior} : inWithUrl;
+        }
+        if (dynamicStringListNodes.has(inWithUrl)) dynamicStringListNodes.add(combined);
+      } else {
+        combined = inWithUrl;
+      }
+    }
     return filterPipedBehavior(combined, inSchema, outSchema, visited, true);
   }
   return filterPipedBehavior(
@@ -916,19 +1277,49 @@ function matchObjectVariantUnionBehavior(
   if (branchBehaviors.every((b): b is ObjectBehaviorNode => b.type === 'OBJECT')) {
     return mergeUnionObjectBehaviors(branchBehaviors);
   }
+  let scalarUrlCtx: UrlContextAnnotation | undefined;
+  for (const b of branchBehaviors) {
+    if (
+      b.type === 'STATIC' &&
+      !lazyBehaviorTargets.has(b) &&
+      !containerUnionTargets.has(b) &&
+      b.nestedBehavior === undefined
+    ) {
+      scalarUrlCtx = strictestUrlContext(scalarUrlCtx, b.urlContext);
+    }
+  }
   const arrayBehaviors = branchBehaviors.filter(
     (b): b is Extract<BehaviorNode, {type: 'ARRAY'}> => b.type === 'ARRAY',
   );
   if (
     arrayBehaviors.length > 0 &&
-    branchBehaviors.every(b => b.type === 'ARRAY' || b.type === 'STATIC')
+    branchBehaviors.every(
+      b =>
+        b.type === 'ARRAY' ||
+        (b.type === 'STATIC' &&
+          !lazyBehaviorTargets.has(b) &&
+          !containerUnionTargets.has(b) &&
+          b.nestedBehavior === undefined),
+    )
   ) {
     const merged = arrayBehaviors
       .slice(1)
       .reduce<BehaviorNode>((acc, cur) => mergeUnionPropertyBehaviors(acc, cur), arrayBehaviors[0]);
+    if (scalarUrlCtx !== undefined) {
+      return {type: 'STATIC', urlContext: scalarUrlCtx, nestedBehavior: merged};
+    }
     return hasActiveBehavior(merged) ? merged : {type: 'STATIC'};
   }
-  return {type: 'STATIC'};
+  if (branchBehaviors.length === 1 && lazyBehaviorTargets.has(branchBehaviors[0])) {
+    return branchBehaviors[0];
+  }
+  const nestedBehavior = mergeContainerUrlBehaviors(branchBehaviors, scalarUrlCtx !== undefined);
+  if (nestedBehavior) {
+    return scalarUrlCtx !== undefined
+      ? {type: 'STATIC', urlContext: scalarUrlCtx, nestedBehavior}
+      : {type: 'STATIC', nestedBehavior};
+  }
+  return scalarUrlCtx !== undefined ? {type: 'STATIC', urlContext: scalarUrlCtx} : {type: 'STATIC'};
 }
 
 function scrapeObjectShape(
@@ -940,7 +1331,9 @@ function scrapeObjectShape(
   for (const [key, value] of Object.entries(objShape)) {
     const behavior = getFieldBehavior(value, visited, options);
     shape[key] =
-      behavior.type === 'STATIC' && isSingleChildPropertySchema(key, value, options)
+      behavior.type === 'STATIC' &&
+      !hasActiveBehavior(behavior) &&
+      isSingleChildPropertySchema(key, value, options)
         ? CHILD_REF_STATIC_NODE
         : behavior;
   }
@@ -961,13 +1354,39 @@ function getFieldBehavior(
   options?: ChildRefAnalysisOptions,
   inArray = false,
 ): BehaviorNode {
+  const behavior = getFieldBehaviorIgnoringUrl(type, visited, options, inArray);
+  if (!type) return behavior;
+  const field = unwrapZodField(type);
+  const unwrapped = field.schema;
+  const unwrappedTypeName = unwrapped?._def?.typeName as string | undefined;
+  if (getUnionOptions(unwrapped) !== undefined || unwrappedTypeName === 'ZodPipeline') {
+    let outerCtx: UrlContextAnnotation | undefined;
+    for (const s of field.traversed) {
+      const raw = getSpecAnnotation(s._def)?.keywords?.[URL_CONTEXT_KEYWORD];
+      if (isUrlContextAnnotation(raw)) {
+        outerCtx = strictestUrlContext(outerCtx, raw);
+      }
+    }
+    return withUrlContext(behavior, outerCtx, true);
+  }
+  return withUrlContext(behavior, urlContextOf(type), true);
+}
+
+function getFieldBehaviorIgnoringUrl(
+  type: z.ZodTypeAny | undefined,
+  visited = new Set<z.ZodTypeAny>(),
+  options?: ChildRefAnalysisOptions,
+  inArray = false,
+): BehaviorNode {
   if (!type) {
     return {type: 'STATIC'};
   }
   const field = unwrapZodField(type);
   for (const s of field.traversed) {
     if (visited.has(s)) {
-      return {type: 'STATIC'};
+      const lazyNode: BehaviorNode = {type: 'STATIC'};
+      lazyBehaviorTargets.set(lazyNode, () => getCachedFieldBehavior(s, options, inArray));
+      return lazyNode;
     }
   }
   const nextVisited = new Set(visited);
@@ -1004,6 +1423,14 @@ function getFieldBehavior(
 
   const typeName = current._def.typeName as string;
 
+  if (typeName === 'ZodPipeline') {
+    const def = current._def as {in: z.ZodTypeAny; out: z.ZodTypeAny};
+    const merged = pipeBehaviors(def['in'], def['out'], nextVisited, options);
+    return merged.type === 'STRUCTURAL' && !canSchemaHoldListRef(current, options)
+      ? {type: 'STATIC'}
+      : merged;
+  }
+
   if (isDynamicDef(defName, typeName)) {
     if (isDynamicBooleanSchema(type) || defName === 'DynamicBoolean') {
       return {type: 'DYNAMIC', isBoolean: true};
@@ -1011,15 +1438,11 @@ function getFieldBehavior(
     if (defName === 'DynamicString') {
       return {type: 'DYNAMIC', isString: true};
     }
-    return {type: 'DYNAMIC'};
-  }
-
-  if (typeName === 'ZodPipeline') {
-    const def = current._def as {in: z.ZodTypeAny; out: z.ZodTypeAny};
-    const merged = pipeBehaviors(def['in'], def['out'], nextVisited, options);
-    return merged.type === 'STRUCTURAL' && !canSchemaHoldListRef(current, options)
-      ? {type: 'STATIC'}
-      : merged;
+    const node: BehaviorNode = {type: 'DYNAMIC'};
+    if (defName === 'DynamicStringList') {
+      dynamicStringListNodes.add(node);
+    }
+    return node;
   }
 
   if (typeName === 'ZodIntersection') {
@@ -1036,7 +1459,7 @@ function getFieldBehavior(
   // Structural matching for A2UI primitives and variant unions using typeName to avoid dual-module instanceof issues
   if (unionOptions) {
     const unionBehavior =
-      matchUnionBehavior(unionOptions, options) ??
+      matchUnionBehavior(unionOptions, nextVisited, options) ??
       (marksOuterChildList ? ({type: 'STRUCTURAL'} as const) : undefined);
     if (unionBehavior) {
       if (unionBehavior.type === 'STRUCTURAL') {
@@ -1190,11 +1613,16 @@ export interface ResolvedChildRef {
 /**
  * Maps raw Zod inferred types to their resolved runtime equivalents.
  *
+ * A property marked as a URL (see `mediaUrl()`) resolves to `string | undefined`,
+ * since the URL security policy may block its value.
+ *
  * For example, an `Action` object becomes a callable `() => Promise<void>` function. The
  * binder walks lists and objects, so an action, binding or child list inside them resolves
  * too, as at the top level.
  */
-export type ResolveA2uiProp<T> = 0 extends 1 & T
+export type ResolveA2uiProp<T> = ResolveUrlBranches<ResolveNonUrlProp<T>>;
+
+type ResolveNonUrlProp<T> = 0 extends 1 & T
   ? T
   : unknown extends T
     ? unknown
@@ -1217,17 +1645,23 @@ export type ResolveA2uiProp<T> = 0 extends 1 & T
  * and so is an object with a string index signature, which carries data. A value bound to
  * the data model is not walked either: the binder hands on the value the model holds.
  */
+type UnbrandUrlElement<E> = E extends unknown ? (IsUrlString<E> extends true ? string : E) : never;
+
+type ResolveArrayItem<Item> = UnbrandUrlElement<ResolveNonUrlProp<Item>>;
+
 type ResolveNested<T> = T extends CheckRule | V1CheckRule | readonly (CheckRule | V1CheckRule)[]
   ? T
-  : T extends readonly (infer Item)[]
-    ? ResolveA2uiProp<Item>[]
-    : T extends (...args: never[]) => unknown
-      ? T
-      : T extends object
-        ? HasStringIndex<T> extends true
-          ? T
-          : {[K in keyof T]: ResolveA2uiProp<T[K]>} & GenerateSetters<T>
-        : T;
+  : T extends string
+    ? T
+    : T extends readonly (infer Item)[]
+      ? ResolveArrayItem<Item>[]
+      : T extends (...args: never[]) => unknown
+        ? T
+        : T extends object
+          ? HasStringIndex<T> extends true
+            ? T
+            : {[K in keyof T]: ResolveA2uiProp<T[K]>} & GenerateSetters<T>
+          : T;
 
 /**
  * Generates two-way binding setters for dynamic properties.
@@ -1421,12 +1855,21 @@ export class GenericBinder<T> {
     isSync: boolean,
     isBoolean?: boolean,
     isString?: boolean,
+    urlContext?: UrlContextAnnotation,
+    nestedBehavior?: BehaviorNode,
   ): unknown {
     const coerce = isBoolean
       ? coerceDynamicBoolean
-      : isString
-        ? coerceDynamicString
-        : (v: unknown) => v;
+      : isUrlContext(urlContext) || nestedBehavior !== undefined
+        ? (v: unknown) =>
+            this.filterNestedUrls(v, path, {
+              type: 'STATIC',
+              ...(urlContext !== undefined ? {urlContext} : {}),
+              ...(nestedBehavior !== undefined ? {nestedBehavior} : {}),
+            })
+        : isString
+          ? coerceDynamicString
+          : (v: unknown) => v;
     const bound = this.context.dataContext.subscribeDynamicValue(value, newVal => {
       this.updateDeepValue(path, coerce(newVal));
       this.notify();
@@ -1438,6 +1881,41 @@ export class GenericBinder<T> {
       bound.unsubscribe();
     }
     return coerce(bound.value);
+  }
+
+  /**
+   * Passes a resolved value of a URL property through the surface's URL
+   * security policy. Components receive the result and don't check it again,
+   * which keeps a rewritten URL (such as a proxy URL) from being checked
+   * against the allowlist a second time.
+   *
+   * @param value The resolved value.
+   * @param path Path of the property within the component's props.
+   * @param urlContext How the component uses the URL.
+   * @return The URL to use, or `undefined` when it is blocked. Blocked string
+   *   elements inside an array are omitted. A value that is not a string (or
+   *   array) is returned unchanged.
+   */
+  private filterUrl(value: unknown, path: string[], urlContext: UrlContext): unknown {
+    if (value === undefined || value === null) return value;
+    if (Array.isArray(value)) {
+      return filterArrayUrlItems(value, path, urlContext, (u, ctx, prop) =>
+        this.context.sanitizeUrl(u, ctx, {propertyName: prop}),
+      );
+    }
+    if (typeof value !== 'string') return value;
+    return this.context.sanitizeUrl(value, urlContext, {propertyName: propertyNameOf(path)});
+  }
+
+  /**
+   * Recursively filters URL properties inside a resolved container value
+   * (array or object) against a scraped `BehaviorNode`. Used for container-level
+   * unions combining a `DataBinding` or scalar with a marked array or object.
+   */
+  private filterNestedUrls(value: unknown, path: string[], behavior: BehaviorNode): unknown {
+    return filterUrlsByBehavior(value, behavior, path, (url, context, propertyName) =>
+      this.context.sanitizeUrl(url, context, {propertyName}),
+    );
   }
 
   /**
@@ -1847,6 +2325,9 @@ export class GenericBinder<T> {
     isSync: boolean,
     parentTarget?: Record<string, unknown>,
   ): unknown {
+    const resolvedBehavior = unwrapLazyBehavior(behavior);
+    if (!resolvedBehavior) return value;
+    behavior = resolvedBehavior;
     if (
       value === undefined ||
       (value === null && !(behavior.type === 'DYNAMIC' && behavior.isBoolean))
@@ -1856,7 +2337,15 @@ export class GenericBinder<T> {
 
     switch (behavior.type) {
       case 'DYNAMIC':
-        return this.bindDynamicValue(value, path, isSync, behavior.isBoolean, behavior.isString);
+        return this.bindDynamicValue(
+          value,
+          path,
+          isSync,
+          behavior.isBoolean,
+          behavior.isString,
+          behavior.urlContext,
+          behavior.nestedBehavior,
+        );
 
       case 'ACTION':
         if (typeof value !== 'object' || Array.isArray(value)) return value;
@@ -1870,17 +2359,109 @@ export class GenericBinder<T> {
         return this.bindCheckable(value, path, isSync, parentTarget);
 
       case 'STATIC':
-        return value;
+        return this.filterNestedUrls(value, path, behavior);
 
-      case 'ARRAY':
+      case 'ARRAY': {
         if (!Array.isArray(value)) {
+          if (isUrlContext(behavior.urlContext)) {
+            return this.filterUrl(value, path, behavior.urlContext);
+          }
           return behavior.templateFallback
             ? this.bindStructuralTemplate(value, path, isSync)
             : value;
         }
+        const element = unwrapLazyBehavior(behavior.element) ?? behavior.element;
+        const elementIsMarkedStaticUrl =
+          element.type === 'STATIC' && isUrlContext(element.urlContext);
+        if (elementIsMarkedStaticUrl) {
+          return filterArrayUrlItems(
+            value,
+            path,
+            element.urlContext as UrlContext,
+            (u, ctx, prop) => this.context.sanitizeUrl(u, ctx, {propertyName: prop}),
+            (item, itemPath) =>
+              element.nestedBehavior !== undefined
+                ? this.filterNestedUrls(item, itemPath, element.nestedBehavior)
+                : item,
+          );
+        }
+        const elementIsMarkedDynamicUrl =
+          element.type === 'DYNAMIC' && isUrlContext(element.urlContext);
+        if (elementIsMarkedDynamicUrl) {
+          const urlCtx = element.urlContext as UrlContext;
+          const nested = element.nestedBehavior;
+          const isListElement = dynamicStringListNodes.has(element);
+          const slots: Array<{present: boolean; value: unknown}> = new Array(value.length);
+          const compact = (): unknown[] => {
+            const out: unknown[] = [];
+            for (const slot of slots) {
+              if (slot?.present) out.push(slot.value);
+            }
+            return out;
+          };
+          const evalItem = (raw: unknown, index: number): {present: boolean; value: unknown} => {
+            const itemPath = [...path, index.toString()];
+            if (typeof raw === 'string') {
+              const allowed = this.filterUrl(raw, itemPath, urlCtx);
+              return allowed === undefined
+                ? {present: false, value: undefined}
+                : {present: true, value: allowed};
+            }
+            const resolvedNested =
+              nested !== undefined ? (unwrapLazyBehavior(nested) ?? nested) : undefined;
+            if (
+              Array.isArray(raw) &&
+              resolvedNested !== undefined &&
+              (resolvedNested.type === 'ARRAY' || containerUnionTargets.has(resolvedNested))
+            ) {
+              return {present: true, value: this.filterNestedUrls(raw, itemPath, resolvedNested)};
+            }
+            if (Array.isArray(raw) && isListElement) {
+              return {present: true, value: this.filterUrl(raw, itemPath, urlCtx)};
+            }
+            let next = raw;
+            if (resolvedNested !== undefined) {
+              next = this.filterNestedUrls(next, itemPath, resolvedNested);
+            }
+            return {present: true, value: next};
+          };
+          for (let index = 0; index < value.length; index++) {
+            const bound = this.context.dataContext.subscribeDynamicValue(value[index], newVal => {
+              slots[index] = evalItem(newVal, index);
+              this.updateDeepValue(path, compact());
+              this.notify();
+            });
+            if (!isSync) {
+              this.dataListeners.push(() => bound.unsubscribe());
+            } else {
+              bound.unsubscribe();
+            }
+            slots[index] = evalItem(bound.value, index);
+          }
+          return compact();
+        }
+        if (isUrlContext(behavior.urlContext)) {
+          return filterArrayUrlItems(
+            value,
+            path,
+            behavior.urlContext,
+            (u, ctx, prop) => this.context.sanitizeUrl(u, ctx, {propertyName: prop}),
+            (item, itemPath) => this.resolveAndBind(item, element, itemPath, isSync),
+          );
+        }
+        if (element.type === 'ARRAY' && isUrlContext(element.urlContext)) {
+          return filterArrayUrlItems(
+            value,
+            path,
+            element.urlContext,
+            (u, ctx, prop) => this.context.sanitizeUrl(u, ctx, {propertyName: prop}),
+            (item, itemPath) => this.resolveAndBind(item, element, itemPath, isSync),
+          );
+        }
         return value.map((item, index) =>
-          this.resolveAndBind(item, behavior.element, [...path, index.toString()], isSync),
+          this.resolveAndBind(item, element, [...path, index.toString()], isSync),
         );
+      }
 
       case 'OBJECT':
         if (typeof value !== 'object' || Array.isArray(value)) return value;
@@ -1972,6 +2553,281 @@ export class GenericBinder<T> {
   }
 }
 
+/** Whether an annotation names a URL context, as opposed to `'none'` or nothing. */
+function isUrlContext(annotation: UrlContextAnnotation | undefined): annotation is UrlContext {
+  return annotation !== undefined && annotation !== 'none';
+}
+
+/** The URL context a behavior node carries, if any. */
+function urlContextOfNode(node: BehaviorNode): UrlContextAnnotation | undefined {
+  return node.type === 'DYNAMIC' || node.type === 'STATIC' || node.type === 'ARRAY'
+    ? node.urlContext
+    : undefined;
+}
+
+/** Whether any node in a behavior subtree carries a URL context check. */
+function hasUrlContext(node: BehaviorNode): boolean {
+  switch (node.type) {
+    case 'DYNAMIC':
+    case 'STATIC':
+      return (
+        isUrlContext(node.urlContext) ||
+        (node.nestedBehavior !== undefined && hasUrlContext(node.nestedBehavior)) ||
+        lazyBehaviorTargets.has(node) ||
+        containerUnionTargets.has(node)
+      );
+    case 'ARRAY':
+      return isUrlContext(node.urlContext) || hasUrlContext(node.element);
+    case 'OBJECT':
+      return (
+        (node.catchall !== undefined && hasUrlContext(node.catchall)) ||
+        Object.values(node.shape).some(hasUrlContext)
+      );
+    default:
+      return false;
+  }
+}
+
+function combineOptionalBehaviors(
+  left: BehaviorNode | undefined,
+  right: BehaviorNode | undefined,
+): BehaviorNode | undefined {
+  if (!left) return right;
+  if (!right) return left;
+  const merged = mergeUnionPropertyBehaviors(left, right);
+  return merged.type === 'STATIC' &&
+    merged.nestedBehavior !== undefined &&
+    !lazyBehaviorTargets.has(merged) &&
+    !containerUnionTargets.has(merged)
+    ? merged.nestedBehavior
+    : merged;
+}
+
+function mergeContainerUrlBehaviors(
+  branches: readonly BehaviorNode[],
+  preserveUnmarkedArrays = false,
+): BehaviorNode | undefined {
+  const objectBranches: ObjectBehaviorNode[] = [];
+  const arrayBranches: Array<Extract<BehaviorNode, {type: 'ARRAY'}>> = [];
+  const lazyBranches: BehaviorNode[] = [];
+
+  for (const b of branches) {
+    if (lazyBehaviorTargets.has(b)) {
+      lazyBranches.push(b);
+      continue;
+    }
+    const unionTarget = containerUnionTargets.get(b);
+    if (unionTarget) {
+      objectBranches.push(unionTarget.object);
+      arrayBranches.push(unionTarget.array);
+      continue;
+    }
+    if (b.type === 'OBJECT' && hasUrlContext(b)) {
+      objectBranches.push(b);
+    } else if (b.type === 'ARRAY' && (preserveUnmarkedArrays || hasUrlContext(b))) {
+      arrayBranches.push(b);
+    } else if (b.type === 'STATIC' && b.nestedBehavior && hasUrlContext(b.nestedBehavior)) {
+      const sub = mergeContainerUrlBehaviors([b.nestedBehavior], preserveUnmarkedArrays);
+      if (sub) {
+        const subUnion = containerUnionTargets.get(sub);
+        if (subUnion) {
+          objectBranches.push(subUnion.object);
+          arrayBranches.push(subUnion.array);
+        } else if (lazyBehaviorTargets.has(sub)) {
+          lazyBranches.push(sub);
+        } else if (sub.type === 'OBJECT') {
+          objectBranches.push(sub);
+        } else if (sub.type === 'ARRAY') {
+          arrayBranches.push(sub);
+        }
+      }
+    }
+  }
+
+  if (lazyBranches.length > 0) {
+    if (objectBranches.length === 0 && arrayBranches.length === 0 && lazyBranches.length === 1) {
+      return lazyBranches[0];
+    }
+    const combinedLazy: BehaviorNode = {type: 'STATIC'};
+    lazyBehaviorTargets.set(combinedLazy, () => {
+      const resolved: BehaviorNode[] = [...objectBranches, ...arrayBranches];
+      for (const lb of lazyBranches) {
+        const target = unwrapLazyBehavior(lb);
+        if (target) resolved.push(target);
+      }
+      return mergeContainerUrlBehaviors(resolved, preserveUnmarkedArrays) ?? {type: 'STATIC'};
+    });
+    return combinedLazy;
+  }
+
+  const mergedObject =
+    objectBranches.length > 0 ? mergeUnionObjectBehaviors(objectBranches) : undefined;
+  const mergedArray =
+    arrayBranches.length > 0
+      ? arrayBranches
+          .slice(1)
+          .reduce<BehaviorNode>(
+            (acc, cur) => mergeUnionPropertyBehaviors(acc, cur),
+            arrayBranches[0],
+          )
+      : undefined;
+  if (mergedObject && mergedArray) {
+    const combined: BehaviorNode = {type: 'STATIC'};
+    containerUnionTargets.set(combined, {
+      object: mergedObject,
+      array: mergedArray as Extract<BehaviorNode, {type: 'ARRAY'}>,
+    });
+    return combined;
+  }
+  return mergedObject ?? mergedArray;
+}
+
+function mergeNestedUrlBehaviors(
+  literalOptions: readonly z.ZodTypeAny[],
+  visited: Set<z.ZodTypeAny>,
+  options?: ChildRefAnalysisOptions,
+  includeUnmarkedArrays = false,
+): BehaviorNode | undefined {
+  const branches: BehaviorNode[] = [];
+  for (const opt of literalOptions) {
+    const typeName = unwrapZodField(opt).schema?._def?.typeName as string | undefined;
+    if (
+      typeName === 'ZodArray' ||
+      typeName === 'ZodObject' ||
+      typeName === 'ZodRecord' ||
+      typeName === 'ZodIntersection' ||
+      typeName === 'ZodPipeline'
+    ) {
+      const behavior = getFieldBehavior(opt, visited, options);
+      if (hasUrlContext(behavior) || (includeUnmarkedArrays && behavior.type === 'ARRAY')) {
+        branches.push(behavior);
+      }
+    }
+  }
+  return mergeContainerUrlBehaviors(branches, includeUnmarkedArrays);
+}
+
+/**
+ * Attaches a URL context to a behavior node: to a DYNAMIC or STATIC leaf, and
+ * to an ARRAY node and its items. Other nodes are returned unchanged.
+ *
+ * @param node The node.
+ * @param urlContext The context to attach, if any.
+ * @param propagateNested Whether an outer mark should also propagate into
+ *   `node.nestedBehavior` (false for sibling scalar-branch marks).
+ */
+function withUrlContext(
+  node: BehaviorNode,
+  urlContext: UrlContextAnnotation | undefined,
+  propagateNested = false,
+): BehaviorNode {
+  if (urlContext === undefined) return node;
+  const current = urlContextOfNode(node);
+  const next = strictestUrlContext(current, urlContext);
+  switch (node.type) {
+    case 'DYNAMIC':
+    case 'STATIC': {
+      const nextNested =
+        propagateNested && node.nestedBehavior !== undefined
+          ? withUrlContext(node.nestedBehavior, urlContext, true)
+          : node.nestedBehavior;
+      if (next === current && nextNested === node.nestedBehavior) return node;
+      const cloned: BehaviorNode = {
+        ...node,
+        urlContext: next,
+        ...(nextNested !== undefined ? {nestedBehavior: nextNested} : {}),
+      };
+      const lazyTarget = lazyBehaviorTargets.get(node);
+      if (lazyTarget) {
+        lazyBehaviorTargets.set(cloned, () =>
+          withUrlContext(lazyTarget(), urlContext, propagateNested),
+        );
+      }
+      const unionTarget = containerUnionTargets.get(node);
+      if (unionTarget) {
+        containerUnionTargets.set(cloned, unionTarget);
+      }
+      if (dynamicStringListNodes.has(node)) {
+        dynamicStringListNodes.add(cloned);
+      }
+      return cloned;
+    }
+    case 'ARRAY':
+      return {
+        ...node,
+        urlContext: next,
+        element:
+          node.element.type === 'ARRAY'
+            ? node.element
+            : withUrlContext(node.element, urlContext, propagateNested),
+      };
+    default:
+      return node;
+  }
+}
+
+function filterArrayUrlItems(
+  items: readonly unknown[],
+  path: string[],
+  urlContext: UrlContext,
+  sanitize: (url: string, context: UrlContext, propertyName: string) => string | undefined,
+  mapNonString: (item: unknown, itemPath: string[]) => unknown = item => item,
+): unknown[] {
+  const filtered: unknown[] = [];
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    const itemPath = [...path, String(index)];
+    if (typeof item === 'string') {
+      const allowed = sanitize(item, urlContext, propertyNameOf(itemPath));
+      if (allowed !== undefined) filtered.push(allowed);
+    } else {
+      filtered.push(mapNonString(item, itemPath));
+    }
+  }
+  return filtered;
+}
+
+/**
+ * Writes a property path as `UrlCheckInfo.propertyName` does: dotted, with
+ * `[]` for list items, such as `items[].imageUrl`.
+ */
+function propertyNameOf(path: readonly string[]): string {
+  let name = '';
+  for (const segment of path) {
+    if (/^\d+$/.test(segment)) name += '[]';
+    else name += name ? `.${segment}` : segment;
+  }
+  return name;
+}
+
+/**
+ * Returns the effective URL context annotation (`'media'`, `'navigation'`,
+ * `'embed'`, `'none'`, or `undefined`) that the binder applies to a top-level
+ * component property. Package-internal: used by universal basic elements to
+ * tell whether the binder already ran the surface policy on a prop.
+ */
+export function resolvedUrlContextForProperty(
+  context: ComponentContext,
+  propertyName: string,
+): UrlContextAnnotation | undefined {
+  const model = context.componentModel;
+  const surface = context.dataContext.surface;
+  const catalog = model.catalog ?? surface?.defaultCatalog ?? surface?.catalog;
+  const api = catalog?.components.get(model.type);
+  if (!api?.schema) return undefined;
+  const childRefOptions = resolveChildRefOptions(catalog?.protocolVersion);
+  const scraped = scrapeComponentBehavior(api.schema, childRefOptions);
+  if (scraped.type !== 'OBJECT') return undefined;
+  const rawNode = Object.hasOwn(scraped.shape, propertyName)
+    ? scraped.shape[propertyName]
+    : scraped.catchall;
+  if (!rawNode) return undefined;
+  const node = unwrapLazyBehavior(rawNode) ?? rawNode;
+  const direct = urlContextOfNode(node);
+  if (direct !== undefined) return direct;
+  return node.type === 'ARRAY' ? urlContextOfNode(node.element) : undefined;
+}
+
 /**
  * Evaluates structural equality between two JSON-compatible values.
  *
@@ -1979,6 +2835,164 @@ export class GenericBinder<T> {
  * @param b Second value to compare.
  * @return Whether the two values are structurally equal.
  */
+/**
+ * Recursively filters URL properties inside a resolved value (scalar, array,
+ * or object) against a scraped `BehaviorNode`.
+ *
+ * Package-internal; shared with `MessageProcessor.sanitizeThemeUrls`.
+ *
+ * @param value Value to filter.
+ * @param behavior Scraped behavior node for `value`.
+ * @param path Current property path segments.
+ * @param sanitize Callback checking a single string URL; returns the allowed or
+ *   rewritten URL, or `undefined` when blocked.
+ * @param deleteBlockedObjectProps Whether blocked properties inside objects
+ *   should be deleted instead of set to `undefined` (used for theme objects).
+ */
+export function filterUrlsByBehavior(
+  value: unknown,
+  behavior: BehaviorNode,
+  path: string[],
+  sanitize: (url: string, context: UrlContext, propertyName: string) => string | undefined,
+  deleteBlockedObjectProps = false,
+): unknown {
+  if (value === undefined || value === null) return value;
+  const resolvedBehavior = unwrapLazyBehavior(behavior);
+  if (!resolvedBehavior) return value;
+  behavior = resolvedBehavior;
+
+  const unionTarget = containerUnionTargets.get(behavior);
+  if (unionTarget) {
+    return filterUrlsByBehavior(
+      value,
+      Array.isArray(value) ? unionTarget.array : unionTarget.object,
+      path,
+      sanitize,
+      deleteBlockedObjectProps,
+    );
+  }
+
+  const filterValueUrl = (val: unknown, currentPath: string[], urlContext: UrlContext): unknown => {
+    if (val === undefined || val === null) return val;
+    if (Array.isArray(val)) {
+      return filterArrayUrlItems(val, currentPath, urlContext, sanitize);
+    }
+    if (typeof val !== 'string') return val;
+    return sanitize(val, urlContext, propertyNameOf(currentPath));
+  };
+
+  switch (behavior.type) {
+    case 'DYNAMIC':
+    case 'STATIC': {
+      if (behavior.nestedBehavior !== undefined) {
+        const nested = unwrapLazyBehavior(behavior.nestedBehavior) ?? behavior.nestedBehavior;
+        const handlesValue =
+          (Array.isArray(value) &&
+            (nested.type === 'ARRAY' || containerUnionTargets.has(nested))) ||
+          (!Array.isArray(value) &&
+            typeof value === 'object' &&
+            (nested.type === 'OBJECT' || containerUnionTargets.has(nested)));
+        if (handlesValue) {
+          return filterUrlsByBehavior(value, nested, path, sanitize, deleteBlockedObjectProps);
+        }
+      }
+      if (isUrlContext(behavior.urlContext)) {
+        return filterValueUrl(value, path, behavior.urlContext);
+      }
+      return value;
+    }
+    case 'ARRAY': {
+      if (!Array.isArray(value)) {
+        return isUrlContext(behavior.urlContext)
+          ? filterValueUrl(value, path, behavior.urlContext)
+          : value;
+      }
+      const element = unwrapLazyBehavior(behavior.element) ?? behavior.element;
+      const elementUrlCtx =
+        element.type === 'DYNAMIC' || element.type === 'STATIC' ? element.urlContext : undefined;
+      if (isUrlContext(elementUrlCtx)) {
+        const isListElement = dynamicStringListNodes.has(element);
+        const nested =
+          element.type === 'DYNAMIC' || element.type === 'STATIC'
+            ? element.nestedBehavior
+            : undefined;
+        const resolvedNested =
+          nested !== undefined ? (unwrapLazyBehavior(nested) ?? nested) : undefined;
+        return filterArrayUrlItems(value, path, elementUrlCtx, sanitize, (item, itemPath) => {
+          if (
+            Array.isArray(item) &&
+            resolvedNested !== undefined &&
+            (resolvedNested.type === 'ARRAY' || containerUnionTargets.has(resolvedNested))
+          ) {
+            return filterUrlsByBehavior(
+              item,
+              resolvedNested,
+              itemPath,
+              sanitize,
+              deleteBlockedObjectProps,
+            );
+          }
+          if (Array.isArray(item) && isListElement) {
+            return filterValueUrl(item, itemPath, elementUrlCtx);
+          }
+          return resolvedNested !== undefined
+            ? filterUrlsByBehavior(
+                item,
+                resolvedNested,
+                itemPath,
+                sanitize,
+                deleteBlockedObjectProps,
+              )
+            : item;
+        });
+      }
+      if (isUrlContext(behavior.urlContext)) {
+        return filterArrayUrlItems(value, path, behavior.urlContext, sanitize, (item, itemPath) =>
+          filterUrlsByBehavior(item, element, itemPath, sanitize, deleteBlockedObjectProps),
+        );
+      }
+      return value.map((item, index) =>
+        filterUrlsByBehavior(
+          item,
+          element,
+          [...path, String(index)],
+          sanitize,
+          deleteBlockedObjectProps,
+        ),
+      );
+    }
+    case 'OBJECT': {
+      if (typeof value !== 'object' || Array.isArray(value)) return value;
+      const record = value as Record<string, unknown>;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(record)) {
+        const propBehavior = Object.hasOwn(behavior.shape, k)
+          ? behavior.shape[k]
+          : behavior.catchall;
+        const filtered = propBehavior
+          ? filterUrlsByBehavior(v, propBehavior, [...path, k], sanitize, deleteBlockedObjectProps)
+          : v;
+        if (deleteBlockedObjectProps && filtered === undefined && v !== undefined) {
+          continue;
+        }
+        if (k === '__proto__') {
+          Object.defineProperty(out, k, {
+            value: filtered,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          out[k] = filtered;
+        }
+      }
+      return out;
+    }
+    default:
+      return value;
+  }
+}
+
 function jsonEquals(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
   if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) {
